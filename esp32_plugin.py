@@ -887,7 +887,8 @@ class Esp32Plugin(Plugin):
                    "docs/mt-control.md, hub-protocol.md section 6): HTTP rules go to "
                    "device=hub (the fake hub applies them itself), `report`/`temp`/`wifi` "
                    "directives to the sensor. Blank and # lines are skipped. Stops at the "
-                   "first line the device rejects.",
+                   "first line the device rejects. On a hub board it first asks for a fresh "
+                   "`status` and fails at once (not_on_network) when the board has no IP.",
                    self.act_expect,
                    {"script": Param("string", "rule lines, one per line (the test's inline "
                                     "block)", required=True)},
@@ -1023,15 +1024,45 @@ class Esp32Plugin(Plugin):
                     f"provisioning ssid {status.get('ap_ssid')!r}")
         return {"status": status}
 
+    @staticmethod
+    def _require_network(ctx: JobContext, b: Board) -> dict:
+        """Fail the step now when the hub board has no IP: its rules only matter
+        to an app that reaches it over Wi-Fi, and an accepted rule on an
+        unreachable board passes here and fails later somewhere unrelated.
+
+        Asks the board for a FRESH `status` over MT control. The cached status
+        can't be used: the firmware prints `@mt - ready` (ip "") right after
+        boot, seconds before Wi-Fi gets its lease, and nothing updates that
+        cache afterwards. The reply also refreshes the cache (Board._learn), so
+        `GET /devices` shows the current ip from then on. Firmware whose status
+        has no `ip` field at all can't be checked: logged, not failed."""
+        status = b.command(ctx, "status")
+        if not isinstance(status, dict) or "ip" not in status:
+            ctx.log("the board's status has no `ip` field: can't check that it is "
+                    "on the network")
+            return status if isinstance(status, dict) else {}
+        if status.get("ip"):
+            return status
+        ssid = status.get("ssid") or ""
+        where = f"Wi-Fi ssid {ssid}, no IP" if ssid else "no Wi-Fi network provisioned, no IP"
+        name = b.mac or b.id
+        raise ActionFailed(f"hub {name} is not on the network ({where}); the app can't "
+                           "reach it", code="not_on_network",
+                           result={"ip": "", "ssid": ssid, "applied": 0, "status": status})
+
     def act_expect(self, ctx: JobContext, p: dict):
         """Apply a block of changes. Nothing is cleared first: rules accumulate on
         the board until a later block overrides them, `-> normal` removes one, or
-        `clear` drops them all."""
+        `clear` drops them all. On a hub board the board must be on the network
+        (a fresh `status` with an ip) before any rule goes out."""
         rules = [ln.strip() for ln in p["script"].splitlines()]
         rules = [ln for ln in rules if ln and not ln.startswith("#")]
         if not rules:
             raise ActionError("script has no rules", code="bad_request")
         hub = self._fake(ctx)
+        if not hub:
+            board: Board = ctx.device
+            self._require_network(ctx, board)
         count = None
         for n, rule in enumerate(rules, 1):
             if hub:

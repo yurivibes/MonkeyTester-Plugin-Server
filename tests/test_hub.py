@@ -348,6 +348,109 @@ class RealHubAndSensorTests(unittest.TestCase):
             code, r = self.h.call("POST", "/jobs", {"action": action, "device": "hub"})
             self.assertEqual((code, r["code"]), (404, "unknown_action"))
 
+
+class ExpectNeedsNetworkTests(unittest.TestCase):
+    """`expect` on a hub board fails at once when the board has no IP: the app
+    can't reach it, so its rules would pass here and fail later somewhere
+    unrelated (MonkeyTester run 342). The ip comes from a fresh `status`, never
+    from the cached ready line (printed before Wi-Fi gets its lease)."""
+
+    MAC = "7c:df:a1:a4:8f:00"
+
+    def setUp(self):
+        self.h = Harness(roles=("hub",), fake_hub="auto", transport="ble")
+        self.addCleanup(self.h.close)
+        self.fw = self.h.fws["/dev/fake0"]
+        self.board = self.h.plugin.boards()[0]
+
+    def sent(self):
+        return [ln.split(" ", 2)[2] for ln in self.fw.received if ln.startswith("@mt p")]
+
+    def device_details(self):
+        code, d = self.h.call("GET", "/devices")
+        self.assertEqual(code, 200)
+        return {x["id"]: x["details"] for x in d["devices"]}[self.MAC]
+
+    def test_no_ip_fails_immediately_and_sends_no_rule(self):
+        self.fw.hub_ip, self.fw.hub_ssid = "", "HoneyPot"
+        before = len(self.sent())
+        t0 = time.monotonic()
+        job = self.h.run("expect", {"script": "GET /time -> 200 10:22 PM"})
+        self.assertLess(time.monotonic() - t0, 3.0)  # no waiting for a lease
+        self.assertEqual(job["state"], "failed", job)
+        self.assertEqual(job["error"]["code"], "not_on_network")
+        self.assertEqual(job["error"]["message"],
+                         f"hub {self.MAC} is not on the network (Wi-Fi ssid HoneyPot, no IP); "
+                         "the app can't reach it")
+        self.assertEqual((job["result"]["ip"], job["result"]["ssid"], job["result"]["applied"]),
+                         ("", "HoneyPot", 0))
+        self.assertEqual(self.sent()[before:], ["status"])  # asked fresh, sent no rule
+        self.assertEqual(self.fw.rules, {})
+
+    def test_unprovisioned_board_says_so(self):
+        self.fw.hub_ip, self.fw.hub_ssid = "", ""
+        job = self.h.run("expect", {"script": "GET /time -> 200 10:22 PM"})
+        self.assertEqual((job["state"], job["error"]["code"]), ("failed", "not_on_network"))
+        self.assertEqual(job["error"]["message"],
+                         f"hub {self.MAC} is not on the network (no Wi-Fi network "
+                         "provisioned, no IP); the app can't reach it")
+
+    def test_stale_cached_ip_is_not_used(self):
+        """The real firmware prints `@mt - ready` with ip "" right after boot and
+        gets its lease ~3 s later; the cache keeps the "". A fresh status says
+        192.168.125.2: the step passes and /devices shows the real ip."""
+        self.board.status = dict(self.board.status, ip="")
+        self.assertEqual(self.device_details()["ip"], "")
+        self.fw.hub_ip = "192.168.125.2"
+        job = self.h.run("expect", {"script": "GET /time -> 200 10:22 PM"})
+        self.assertEqual(job["state"], "passed", job)
+        self.assertEqual(self.sent()[-2:], ["status", "rule GET /time -> 200 10:22 PM"])
+        self.assertEqual(self.fw.rules, {("GET", "/time"): "200 10:22 PM"})
+        self.assertEqual(self.device_details()["ip"], "192.168.125.2")
+
+    def test_fresh_no_ip_wins_over_a_cached_ip(self):
+        """The other direction: the board lost its lease after the cache was
+        filled. The fresh status decides."""
+        self.assertEqual(self.device_details()["ip"], "192.168.125.20")
+        self.fw.hub_ip = ""
+        job = self.h.run("expect", {"script": "GET /time -> 200 10:22 PM"})
+        self.assertEqual((job["state"], job["error"]["code"]), ("failed", "not_on_network"))
+        self.assertEqual(self.device_details()["ip"], "")
+
+    def test_status_without_ip_field_is_not_checked(self):
+        orig = self.fw.status
+
+        def no_ip():
+            st = orig()
+            st.pop("ip", None)
+            return st
+        self.fw.status = no_ip
+        job = self.h.run("expect", {"script": "GET /time -> 500"})
+        self.assertEqual(job["state"], "passed", job)
+        self.assertTrue(any("no `ip` field" in ln for ln in job["log"]), job["log"])
+
+    def test_silent_board_fails_with_no_reply(self):
+        self.fw.silent = True
+        job = self.h.run("expect", {"script": "GET /time -> 500"})
+        self.assertEqual((job["state"], job["error"]["code"]), ("failed", "no_reply"))
+
+    def test_serial_only_actions_dont_need_the_network(self):
+        """clear, forget, reset and factory-reset change state over USB serial
+        (and a reboot only gets its lease seconds later): no network check."""
+        self.fw.hub_ip, self.fw.hub_ssid = "", "HoneyPot"
+        self.fw.sensors = {"aa:00:00:00:00:01"}
+        self.assertEqual(self.h.run("clear")["state"], "passed")
+        self.assertEqual(self.h.run("forget", {"mac": "aa:00:00:00:00:01"})["state"], "passed")
+        self.assertEqual(self.h.run("reset")["state"], "passed")
+        self.assertEqual(self.h.run("factory-reset")["state"], "passed")
+
+    def test_fake_server_is_exempt(self):
+        """The fake server is software on the plugin host: always reachable."""
+        h = Harness(roles=("sensor",), fake_hub="auto", transport="ble")
+        self.addCleanup(h.close)
+        job = h.run("expect", {"script": "GET /time -> 200 10:22 PM"}, device="hub")
+        self.assertEqual((job["state"], job["device"]), ("passed", FAKE_HUB_ID), job)
+
 class FakeHubApiTests(unittest.TestCase):
     def setUp(self):
         self.hub = start_hub(self)

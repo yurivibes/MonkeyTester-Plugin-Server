@@ -87,7 +87,7 @@ Tests don't change between the fake server and a real hub board.
 | `flash` | `firmware_dir` (path, required — e.g. `result/` of `nix build .#firmware-c3-release-test` in the server firmware; must be under `ESP32_FIRMWARE_ROOT`/`ESP32_FIRMWARE_ROOTS`/`/nix/store`, or `upload:<id>`, anything else is a 400, see SECURITY.md), `erase` (bool, false), `wait_ready` (bool, true), `baud` (int; ignored on a native port) | esptool succeeds and, with `wait_ready`, the board prints `@mt - ready` (or answers `status`) after reboot | 180 s |
 | `reset` | `wait_ready` (bool, true) | The board reboots — EN is pulsed through the adapter's RTS pin on a `uart-bridge` port, esptool's own hard reset on a native `usb-serial-jtag` one — and prints `@mt - ready`. A reboot drops every rule | 30 s |
 | `factory-reset` | — | The board forgets its build-time network state, reboots, and comes back ready with no rules (the fake server: registry, history and rules erased) | 30 s |
-| `expect` | `script` (string, required; the test's inline block) | The device accepted every rule line | 30 s |
+| `expect` | `script` (string, required; the test's inline block) | A hub board is on the network (a fresh `status` reports an `ip`) and the device accepted every rule line | 30 s |
 | `clear` | — | The device dropped every rule | 10 s |
 | `forget` | `mac` (string, required) | The server forgot that sensor (registry and history), like `DELETE /devices/<mac>` | 10 s |
 
@@ -97,7 +97,7 @@ What each action does per device:
 |---|---|---|
 | `flash`, `reset` | yes | `unsupported` (error) — software, no firmware/reset line |
 | `factory-reset` | erases state, reboots | clears registry, history and rules |
-| `expect` | relays `rule` lines | applies the server rule language itself |
+| `expect` | checks the board has an IP (fresh `status`), then relays `rule` lines | applies the server rule language itself (always reachable: no network check) |
 | `clear` | relays `clear` | drops every rule |
 | `forget` | relays `forget <mac>` | forgets the sensor; `device_error` if unknown |
 
@@ -134,6 +134,37 @@ one rule). On the fake server the plugin applies the same rule language itself
 `sequence` replaces every `temperature_c` with the next value; `hang` holds the
 request up to 120 s; a rule for `POST /report` replaces the real handler).
 
+### The hub must be on the network
+
+The rules only matter to an app that reaches the hub over Wi-Fi. A board that
+accepts a rule over USB serial but has no IP would pass the step, and the test
+would fail later somewhere unrelated (the app shows `--:--` and a screenshot
+doesn't match). So on a hub board, before any rule goes out, the plugin sends
+`status` over MT control and reads `ip` from **that** reply. When `ip` is empty
+the job fails at once — state `failed`, code `not_on_network`, no rule sent, no
+waiting for a lease:
+
+```
+hub 7c:df:a1:a4:8f:44 is not on the network (Wi-Fi ssid HoneyPot, no IP); the app can't reach it
+```
+
+(`no Wi-Fi network provisioned, no IP` when the board has no ssid either;
+`result` carries `ip`, `ssid`, `applied: 0` and the fresh `status`.)
+
+It is a fresh request on purpose: the firmware prints `@mt - ready` (with
+`ip: ""`) right after boot, seconds before Wi-Fi gets its lease, so the cached
+status the plugin keeps from that line is stale. A fresh `status` reply also
+updates that cache, so `GET /devices` shows the board's current `ip` after
+every `expect`. Firmware whose `status` has no `ip` field can't be checked:
+the plugin logs that and goes on.
+
+Only `expect` checks. `clear` and `forget` change board state over USB serial
+and are true whether or not the board is on Wi-Fi (and `clear` is a cleanup
+step that must not fail for an unrelated reason). `reset`, `factory-reset` and
+`flash` with `wait_ready` stop at the ready line: a rebooted board takes a few
+seconds to get its DHCP lease, and the check doesn't wait. The fake server is
+software on the plugin host and always reachable.
+
 Sensor directives (`report on|off`, `temp …`, `wifi`/`mqtt`) belong to sensor
 boards at the ESP32-SENSOR plugin; a hub board rejects them.
 
@@ -149,6 +180,7 @@ aren't sent.
 | Code | State | Meaning |
 |---|---|---|
 | `rule_rejected` | failed | The firmware rejected a rule line (`result.line`, `result.error`) |
+| `not_on_network` | failed | `expect` on a hub board whose fresh `status` has no `ip`: the app can't reach it; no rule was sent (`result.ssid`, `result.status`) |
 | `no_reply` | failed | No MT reply in time: hung firmware or a build without MT control |
 | `device_error` | failed | The firmware answered `err` to `clear`/`forget`, or the fake server doesn't know the MAC given to `forget` |
 | `unknown_device` | (HTTP 404 on `POST /jobs`) | `device=` matched nothing: no hub board and `ESP32_FAKE_HUB=off`, or an unknown MAC/port |
