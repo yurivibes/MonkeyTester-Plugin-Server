@@ -29,6 +29,7 @@ import socket
 import threading
 import time
 from collections import OrderedDict
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
@@ -52,6 +53,12 @@ MAX_PATH_LEN = 256
 SOCKET_TIMEOUT_S = 10
 # Every interface on purpose: the sensor board connects over Wi-Fi.
 FAKE_HUB_DEFAULT_BIND = "0.0.0.0"  # nosec B104 - LAN device endpoint by design, see above
+
+# The fake server never exposes the host's real time: every wall-clock value it
+# serves (time topic, last_seen_ms, history ts_ms, {ts_ms}) comes from a mock
+# clock, frozen at this instant until a test sets it with `clock …`.
+MOCK_CLOCK_DEFAULT_MS = 1_767_225_600_000   # 2026-01-01T00:00:00Z
+MOCK_CLOCK_MAX_MS = 253_402_300_799_000     # 9999-12-31T23:59:59Z
 
 FAKE_MQTT_DEFAULT_PORT = 1883      # the board's CONFIG_SERVER_MQTT_PORT default
 TOPIC_ROOT = "ts"                  # ts/<device>/info, ts/<device>/devices/<mac>
@@ -145,6 +152,61 @@ def parse_rule(line: str):
     return key, Rule("status", status, body, text=line)
 
 
+def parse_clock_value(text: str) -> int:
+    """`2026-06-01T12:00:00Z` (optionally `.123`) or epoch milliseconds -> epoch ms."""
+    if text.isdigit():
+        ms = int(text)
+    else:
+        if not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,3})?Z", text):
+            raise ValueError(f"bad clock time {text!r} (YYYY-MM-DDTHH:MM:SS[.mmm]Z "
+                             "in UTC, or epoch ms)")
+        try:
+            dt = datetime.strptime(text[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
+        except ValueError:
+            raise ValueError(f"bad clock time {text!r}") from None
+        frac = text[20:-1] if "." in text else ""
+        ms = int(dt.timestamp()) * 1000 + (int(frac.ljust(3, "0")) if frac else 0)
+    if not 0 <= ms <= MOCK_CLOCK_MAX_MS:
+        raise ValueError(f"clock time out of range: {text}")
+    return ms
+
+
+def format_clock(ms: int) -> str:
+    dt = datetime.fromtimestamp(ms / 1000, tz=timezone.utc)
+    return dt.strftime("%Y-%m-%dT%H:%M:%S") + (f".{ms % 1000:03d}" if ms % 1000 else "") + "Z"
+
+
+class MockClock:
+    """The fake server's wall clock. `frozen`: always `start_ms`. `tick`:
+    `start_ms` plus the (monotonic) time since it was set."""
+
+    def __init__(self, mono, start_ms: int = MOCK_CLOCK_DEFAULT_MS, mode: str = "frozen"):
+        self._mono = mono          # callable, late-bound so tests can drive it
+        self.set(start_ms, mode)
+
+    def set(self, start_ms: int, mode: str) -> None:
+        self.start_ms, self.mode, self.anchor = start_ms, mode, self._mono()
+
+    def elapsed_s(self) -> float:
+        return self._mono() - self.anchor if self.mode == "tick" else 0.0
+
+    def now_ms(self) -> int:
+        return self.start_ms + int(self.elapsed_s() * 1000)
+
+    def now_s(self) -> float:
+        return self.now_ms() / 1000
+
+    def second_ms(self) -> int:
+        """now, on the last whole second since the clock was set (the time topic)."""
+        return self.start_ms + int(self.elapsed_s()) * 1000
+
+    def is_default(self) -> bool:
+        return self.start_ms == MOCK_CLOCK_DEFAULT_MS and self.mode == "frozen"
+
+    def describe(self) -> str:
+        return f"{format_clock(self.start_ms)} {self.mode}"
+
+
 def parse_values(vals: list) -> list:
     if not 1 <= len(vals) <= MAX_SEQUENCE:
         raise ValueError(f"bad sequence (1-{MAX_SEQUENCE} values)")
@@ -231,8 +293,10 @@ class FakeHub:
         self.fw = fw
         self.advertiser_factory = advertiser_factory or MdnsAdvertiser
         self.log = log or (lambda msg: None)
-        self.now_wall = time.time        # epoch seconds: *_ms fields, history minutes
-        self.now_mono = time.monotonic   # online / age_s
+        self.now_mono = time.monotonic   # online / age_s (relative, never shown as a time)
+        self.clock = MockClock(lambda: self.now_mono())
+        self._clock_reset = threading.Event()  # wakes the time ticker when the clock is set
+        self.now_wall = self.clock.now_s  # epoch s: *_ms fields, history minutes, {ts_ms}
         self._lock = threading.RLock()
         self._sensors: dict = {}         # mac -> registry entry
         self._history: dict = {}         # mac -> OrderedDict(minute -> temperature_c)
@@ -326,9 +390,15 @@ class FakeHub:
             self.tick()
 
     def _time_ticker(self, stop: threading.Event) -> None:
-        """`time` on every whole second of the host clock (the board ticks on
-        its synced clock's second boundary)."""
-        while not stop.wait(1.0 - (time.time() % 1.0)):
+        """`time` every second, on the mock clock's whole seconds (frozen: the
+        same value every second)."""
+        while not stop.is_set():
+            woken = self._clock_reset.wait(1.0 - ((self.now_mono() - self.clock.anchor) % 1.0))
+            if stop.is_set():
+                return
+            if woken:  # the clock was set (and published): restart the second
+                self._clock_reset.clear()
+                continue
             self.publish_time()
 
     def _advertise(self, adv) -> None:
@@ -358,6 +428,7 @@ class FakeHub:
             self.mdns_state = "off"
             broker, self.broker = self.broker, None
             self._ticker_stop.set()
+            self._clock_reset.set()  # wake the time ticker so it sees the stop
             self.mqtt_state = "off"
         if broker is not None:
             broker.stop()
@@ -386,7 +457,9 @@ class FakeHub:
                     "mqtt_publish": "on" if self._mqtt_publish else "off",
                     "mqtt_port": b.port if b is not None else 0,
                     "mqtt_clients": b.client_count() if b is not None else 0,
-                    "mqtt_state": self.mqtt_state}
+                    "mqtt_state": self.mqtt_state,
+                    "clock": format_clock(int(self.now_wall() * 1000)),
+                    "clock_mode": self.clock.mode}
 
     def _rule_count(self) -> int:
         return (len(self._rules) + len(self._mqtt_payloads)
@@ -397,6 +470,10 @@ class FakeHub:
         if words and words[0] == "mqtt":
             with self._lock:
                 self._mqtt_directive(line)
+                return self._rule_count()
+        if words and words[0] == "clock":
+            with self._lock:
+                self._clock_directive(words[1:])
                 return self._rule_count()
         key, rule = parse_rule(line)
         with self._lock:
@@ -425,6 +502,10 @@ class FakeHub:
             self._mqtt_sequence = None
             self._mqtt_publish = True
             self._set_mqtt_on(True)
+            if not self.clock.is_default():
+                self.clock.set(MOCK_CLOCK_DEFAULT_MS, "frozen")
+                self._clock_reset.set()
+                self._publish_time()
             if was_paused:
                 self._publish_all()
                 return
@@ -468,7 +549,25 @@ class FakeHub:
                 out["mqtt"] = "off"
             if not self._mqtt_publish:
                 out["mqtt publish"] = "off"
+            if not self.clock.is_default():
+                out["clock"] = self.clock.describe()
             return out
+
+    def _clock_directive(self, args: list) -> None:
+        """`clock <time> [frozen|tick]`, `clock frozen|tick`, `clock normal`
+        (lock held). Fake-server only: a board keeps its SNTP clock."""
+        if args == ["normal"]:
+            start, mode = MOCK_CLOCK_DEFAULT_MS, "frozen"
+        elif len(args) == 1 and args[0] in ("frozen", "tick"):
+            start, mode = self.clock.now_ms(), args[0]  # keep the current time
+        elif len(args) in (1, 2) and (len(args) == 1 or args[1] in ("frozen", "tick")):
+            start, mode = parse_clock_value(args[0]), args[1] if len(args) == 2 else "frozen"
+        else:
+            raise ValueError("expected clock <YYYY-MM-DDTHH:MM:SSZ|epoch-ms> [frozen|tick], "
+                             "clock frozen|tick or clock normal")
+        self.clock.set(start, mode)
+        self._clock_reset.set()
+        self._publish_time()
 
     # ── MQTT (section 4a) and the `mqtt` directives ────────────
 
@@ -598,9 +697,13 @@ class FakeHub:
             self._publish_time()
 
     def _publish_time(self) -> None:
-        # the host clock is the fake's synced clock: time_synced is always true,
-        # like /info.json; `mqtt payload time …` imitates an unsynced server
-        payload = json.dumps({"ts_ms": int(self.now_wall() * 1000), "time_synced": True},
+        # the mock clock, never the host's: time_synced is always true, like
+        # /info.json; `mqtt payload time …` imitates an unsynced server.
+        # now_wall is replaceable (tests); with the mock clock in place the
+        # topic carries whole seconds since the clock was set
+        ts = (self.clock.second_ms() if self.now_wall == self.clock.now_s
+              else int(self.now_wall() * 1000))
+        payload = json.dumps({"ts_ms": ts, "time_synced": True},
                              separators=(",", ":")).encode()
         self._mqtt_publish_topic("time", payload)
 

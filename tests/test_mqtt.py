@@ -183,8 +183,100 @@ class TimeTests(MqttTestCase):
         self.assertEqual(c.message()[0], ROOT + "time")
 
 
+class MockClockTests(unittest.TestCase):
+    """The fake server never serves the host's real time (user rule): a mock
+    clock, frozen at 2026-01-01T00:00:00Z until a test sets it."""
+
+    DEFAULT = 1_767_225_600_000
+
+    def setUp(self):
+        self.mono = [500.0]
+        self.hub = FakeHub(port=0, bind="127.0.0.1", address="127.0.0.1",
+                           advertiser_factory=FakeAdvertiser, mqtt_port=0, time_ticks=False)
+        self.hub.now_mono = lambda: self.mono[0]
+        self.hub.clock.set(self.DEFAULT, "frozen")  # re-anchor on the test's mono
+        self.hub.start()
+        self.addCleanup(self.hub.stop)
+        self.http = HubClient(self.hub)
+        self.c = MqttClient(self.hub.status()["mqtt_port"])
+        self.addCleanup(self.c.close)
+        self.c.subscribe(ROOT + "time")
+
+    def ts(self):
+        return json.loads(self.c.message()[1])["ts_ms"]
+
+    def test_default_is_fixed_and_frozen(self):
+        self.assertEqual(self.ts(), self.DEFAULT)
+        self.mono[0] += 3600
+        self.hub.publish_time()
+        self.assertEqual(self.ts(), self.DEFAULT)
+        self.http.post_report(mac=A)
+        self.assertEqual(self.http.get("/devices/" + A)[1]["last_seen_ms"], self.DEFAULT)
+        self.assertEqual(self.hub.fill("{ts_ms}"), str(self.DEFAULT))
+        self.assertEqual(self.hub.status()["clock"], "2026-01-01T00:00:00Z")
+
+    def test_no_value_ever_comes_from_the_host_clock(self):
+        real = int(__import__("time").time() * 1000)
+        self.http.post_report(mac=A)
+        hist = self.http.get(f"/devices/{A}/history")[1]["readings"]
+        values = [self.ts(), self.http.get("/devices/" + A)[1]["last_seen_ms"],
+                  int(self.hub.fill("{ts_ms}"))] + [r["ts_ms"] for r in hist]
+        self.assertTrue(all(abs(v - real) > 86_400_000 for v in values), values)
+
+    def test_set_frozen(self):
+        self.ts()
+        self.assertEqual(self.hub.add_rule("clock 2026-06-01T12:00:00Z"), 0)
+        self.assertEqual(self.ts(), 1_780_315_200_000)  # published at once
+        self.mono[0] += 10
+        self.hub.publish_time()
+        self.assertEqual(self.ts(), 1_780_315_200_000)
+        self.assertEqual(self.hub.rules()["clock"], "2026-06-01T12:00:00Z frozen")
+
+    def test_tick_advances_whole_seconds_and_drives_every_timestamp(self):
+        self.ts()
+        self.hub.add_rule("clock 1780315200000 tick")
+        self.assertEqual(self.ts(), 1_780_315_200_000)
+        self.mono[0] += 2.6
+        self.hub.publish_time()
+        self.assertEqual(self.ts(), 1_780_315_202_000)  # whole seconds on the topic
+        self.http.post_report(mac=A)
+        self.assertEqual(self.http.get("/devices/" + A)[1]["last_seen_ms"], 1_780_315_202_600)
+        self.assertEqual(self.hub.fill("{ts_ms}"), "1780315202600")
+        self.mono[0] += 60
+        self.http.post_report(mac=A, temp=22.0)
+        hist = self.http.get(f"/devices/{A}/history")[1]["readings"]
+        self.assertEqual([r["ts_ms"] for r in hist], [1_780_315_200_000, 1_780_315_260_000])
+
+    def test_mode_switch_keeps_the_time_and_normal_or_clear_resets(self):
+        self.ts()
+        self.hub.add_rule("clock 2026-06-01T12:00:00Z tick")
+        self.ts()
+        self.mono[0] += 5
+        self.hub.add_rule("clock frozen")
+        self.assertEqual(self.ts(), 1_780_315_205_000)
+        self.mono[0] += 5
+        self.hub.publish_time()
+        self.assertEqual(self.ts(), 1_780_315_205_000)
+        self.hub.add_rule("clock normal")
+        self.assertEqual(self.ts(), self.DEFAULT)
+        self.hub.add_rule("clock 2030-01-01T00:00:00.250Z")
+        self.assertEqual(self.ts(), 1_893_456_000_250)
+        self.hub.clear()
+        self.assertEqual(self.ts(), self.DEFAULT)
+        self.assertNotIn("clock", self.hub.rules())
+
+    def test_bad_clock_lines(self):
+        for line in ("clock", "clock tomorrow", "clock 2026-06-01 12:00:00",
+                     "clock 2026-06-01T12:00:00", "clock 2026-13-01T00:00:00Z",
+                     "clock 2026-06-01T12:00:00Z sometimes", "clock 99999999999999999",
+                     "clock normal now"):
+            with self.assertRaises(ValueError, msg=line):
+                self.hub.add_rule(line)
+        self.assertEqual(self.hub.status()["clock"], "2026-01-01T00:00:00Z")
+
+
 class TimeTickerTests(unittest.TestCase):
-    def test_ticks_every_second_on_the_second(self):
+    def test_ticks_every_second(self):
         hub = FakeHub(port=0, bind="127.0.0.1", address="127.0.0.1",
                       advertiser_factory=FakeAdvertiser, mqtt_port=0)
         hub.start()
@@ -192,10 +284,15 @@ class TimeTickerTests(unittest.TestCase):
         c = MqttClient(hub.status()["mqtt_port"])
         self.addCleanup(c.close)
         c.subscribe(ROOT + "time")
-        c.message()  # the retained one
-        stamps = [json.loads(c.message(2.0)[1])["ts_ms"] for _ in range(3)]
-        self.assertEqual([b - a for a, b in zip(stamps, stamps[1:])], [1000, 1000])
-        self.assertTrue(all(s % 1000 < 200 for s in stamps), stamps)
+        self.assertEqual(json.loads(c.message()[1])["ts_ms"], MockClockTests.DEFAULT)
+        hub.add_rule("clock 2026-06-01T12:00:00Z tick")
+        start = time.monotonic()
+        stamps = [json.loads(c.message(2.0)[1])["ts_ms"] for _ in range(4)]
+        self.assertEqual([s - 1_780_315_200_000 for s in stamps], [0, 1000, 2000, 3000])
+        self.assertAlmostEqual(time.monotonic() - start, 3.0, delta=0.4)
+        hub.add_rule("clock frozen")
+        frozen = [json.loads(c.message(2.0)[1])["ts_ms"] for _ in range(3)]
+        self.assertEqual(len(set(frozen)), 1)  # still sent every second, same value
 
 
 class DirectiveTests(MqttTestCase):

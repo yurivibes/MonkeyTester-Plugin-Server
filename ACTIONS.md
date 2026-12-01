@@ -64,8 +64,8 @@ sections 1-4 and 4a (MQTT) and the server rule language from
   publisher (clients' publishes are dropped):
   - `ts/tshub-fake/info` — the `/info.json` object (its `mqtt` field is the
     broker port), republished when it changes;
-  - `ts/tshub-fake/time` — `{"ts_ms":…,"time_synced":true}` from the host clock,
-    every whole second (TimeAppDemo's clock);
+  - `ts/tshub-fake/time` — `{"ts_ms":…,"time_synced":true}` from the **mock
+    clock** (below), every second (TimeAppDemo's clock);
   - `ts/tshub-fake/devices/<mac>` — the `/devices/<mac>` entry, on every report,
     when the sensor goes offline, and at broker start; an **empty** retained
     payload when it is forgotten, evicted or factory-reset.
@@ -78,10 +78,17 @@ sections 1-4 and 4a (MQTT) and the server rule language from
   default-route interface's, or `ESP32_FAKE_HUB_ADDR`. Needs python `zeroconf`
   (in the flake; `pip install zeroconf` otherwise). If advertising fails, HTTP
   keeps working and `details.mdns` in `/devices` says why.
+- **Mock clock — the fake never serves the host's real time.** Every wall-clock
+  value it serves (the `time` topic, `last_seen_ms`, history `ts_ms`, `{ts_ms}`
+  in rule bodies) comes from a clock that starts **frozen at
+  2026-01-01T00:00:00Z** and changes only when a test sets it (`clock`, below).
+  `online` / `age_s` still use real elapsed time, so sensors go offline as on
+  a board. `time_synced` is always true. A real server board keeps its SNTP
+  clock and rejects `clock`.
 - Registry of 16 sensors keyed by MAC (evicts the one offline longest; 507 when
   all 16 are online), per-minute history (180 points, last good reading of each
   minute), `online` while the last report is younger than
-  `max(3 × interval_s, 15 s)`, epoch-ms times from the host clock
+  `max(3 × interval_s, 15 s)`, epoch-ms times from the mock clock
   (`time_synced` is always true). Everything lives in memory: restarting the
   plugin empties it.
 
@@ -166,6 +173,25 @@ Same lines on a hub board and on the fake server (firmware `docs/mt-control.md`,
 
 Overrides count toward the 16-rule limit; `clear` drops them all, turns the
 broker and publishing back on and republishes the real payloads.
+
+### Mock clock (fake server only)
+
+| Line | Effect |
+|---|---|
+| `clock 2026-06-01T12:00:00Z` | Set the clock (UTC, optional `.mmm`; or epoch ms), **frozen** there |
+| `clock 2026-06-01T12:00:00Z tick` | Set it and let it run: +1 s per real second (`time` carries whole seconds) |
+| `clock frozen` / `clock tick` | Stop / start it at the current mock time |
+| `clock normal` | Back to the default: 2026-01-01T00:00:00Z, frozen |
+
+The new time is published on `time` at once; `clear` (and `factory-reset`)
+restore the default. `/devices` shows it as `details.clock` / `clock_mode`.
+
+```
+ESP32-SERVER: expect
+  clock 2026-06-01T23:59:58Z tick
+END
+# …the app shows 23:59:58, 23:59:59, 00:00:00 (June 2)…
+```
 
 ```
 ESP32-SERVER: expect

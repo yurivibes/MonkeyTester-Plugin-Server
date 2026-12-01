@@ -754,7 +754,8 @@ class Esp32Plugin(Plugin):
                             "sensors": st["sensors"], "rules": st["rules"],
                             "mdns": st["mdns"], "mqtt_port": st["mqtt_port"],
                             "mqtt_state": st["mqtt_state"],
-                            "mqtt_clients": st["mqtt_clients"]}}
+                            "mqtt_clients": st["mqtt_clients"],
+                            "clock": st["clock"], "clock_mode": st["clock_mode"]}}
 
     def close(self) -> None:
         if self.fake_hub is not None:
