@@ -84,7 +84,7 @@ class HubClient:
 def start_hub(test):
     FakeAdvertiser.instances = []
     hub = FakeHub(port=0, bind="127.0.0.1", address="127.0.0.1", fw="9.9.9",
-                  advertiser_factory=FakeAdvertiser, mqtt_port=0)
+                  advertiser_factory=FakeAdvertiser, mqtt_port=0, time_ticks=False)
     hub.start()
     test.addCleanup(hub.stop)
     return hub

@@ -72,7 +72,8 @@ class FeedTests(MqttTestCase):
         self.http.post_report(mac=B, temp=18.0)
         c = self.client(ROOT + "#")
         got = {t: (json.loads(p), r) for t, p, r in c.messages()}
-        self.assertEqual(set(got), {ROOT + "info", ROOT + "devices/" + A, ROOT + "devices/" + B})
+        self.assertEqual(set(got), {ROOT + "info", ROOT + "time",
+                                    ROOT + "devices/" + A, ROOT + "devices/" + B})
         self.assertTrue(all(r for _, r in got.values()))
         self.assertEqual(got[ROOT + "devices/" + B][0]["temperature_c"], 18.0)
         self.assertEqual(got[ROOT + "info"][0]["sensors"], 2)
@@ -100,8 +101,9 @@ class FeedTests(MqttTestCase):
         self.hub.factory_reset()
         c = self.client(ROOT + "#")
         msgs = c.messages()
-        self.assertEqual([t for t, _, _ in msgs], [ROOT + "info"])
-        self.assertEqual(json.loads(msgs[0][1])["sensors"], 0)
+        got = {t: json.loads(pl) for t, pl, _ in msgs}
+        self.assertEqual(set(got), {ROOT + "info", ROOT + "time"})
+        self.assertEqual(got[ROOT + "info"]["sensors"], 0)
 
     def test_offline_flip_is_published(self):
         self.http.post_report(mac=A, interval_s=3)
@@ -146,6 +148,56 @@ class FeedTests(MqttTestCase):
         self.wait_clients(0)
 
 
+class TimeTests(MqttTestCase):
+    def test_time_is_retained_and_follows_the_clock(self):
+        self.hub.publish_time()
+        c = self.client(ROOT + "time")
+        topic, payload, retain = c.message()
+        self.assertEqual((topic, retain), (ROOT + "time", True))
+        self.assertEqual(json.loads(payload), {"ts_ms": 1_793_919_600_000, "time_synced": True})
+        self.clock.advance(1)
+        self.hub.publish_time()
+        self.assertEqual(json.loads(c.message()[1])["ts_ms"], 1_793_919_601_000)
+
+    def test_override_freezes_or_unsyncs_the_clock(self):
+        c = self.client(ROOT + "time")
+        c.messages()
+        self.hub.add_rule('mqtt payload time {"ts_ms":0,"time_synced":false}')
+        self.assertEqual(json.loads(c.message()[1]), {"ts_ms": 0, "time_synced": False})
+        self.clock.advance(5)
+        self.hub.publish_time()  # each tick sends the override again
+        self.assertEqual(json.loads(c.message()[1]), {"ts_ms": 0, "time_synced": False})
+        self.hub.add_rule('mqtt payload time {"ts_ms":{ts_ms},"time_synced":true,"x":1}')
+        self.assertEqual(json.loads(c.message()[1])["ts_ms"], 1_793_919_605_000)
+        self.hub.add_rule("mqtt payload time normal")
+        self.assertEqual(json.loads(c.message()[1]), {"ts_ms": 1_793_919_605_000,
+                                                      "time_synced": True})
+
+    def test_publish_off_stops_the_ticks(self):
+        c = self.client(ROOT + "time")
+        c.messages()
+        self.hub.add_rule("mqtt publish off")
+        self.hub.publish_time()
+        self.assertEqual(c.messages(), [])
+        self.hub.add_rule("mqtt publish on")
+        self.assertEqual(c.message()[0], ROOT + "time")
+
+
+class TimeTickerTests(unittest.TestCase):
+    def test_ticks_every_second_on_the_second(self):
+        hub = FakeHub(port=0, bind="127.0.0.1", address="127.0.0.1",
+                      advertiser_factory=FakeAdvertiser, mqtt_port=0)
+        hub.start()
+        self.addCleanup(hub.stop)
+        c = MqttClient(hub.status()["mqtt_port"])
+        self.addCleanup(c.close)
+        c.subscribe(ROOT + "time")
+        c.message()  # the retained one
+        stamps = [json.loads(c.message(2.0)[1])["ts_ms"] for _ in range(3)]
+        self.assertEqual([b - a for a, b in zip(stamps, stamps[1:])], [1000, 1000])
+        self.assertTrue(all(s % 1000 < 200 for s in stamps), stamps)
+
+
 class DirectiveTests(MqttTestCase):
     def test_mqtt_off_drops_clients_and_refuses_until_on(self):
         self.http.post_report(mac=A)
@@ -160,7 +212,7 @@ class DirectiveTests(MqttTestCase):
         self.assertEqual(self.http.get("/devices")[0], 200)  # HTTP unaffected
         self.hub.add_rule("mqtt on")
         c2 = self.client(ROOT + "#", cid="back")
-        self.assertEqual(len(c2.messages()), 2)  # info + A, retained
+        self.assertEqual(len(c2.messages()), 3)  # info + time + A, retained
 
     def test_publish_off_freezes_then_on_catches_up(self):
         self.http.post_report(mac=A, temp=20.0)
@@ -250,6 +302,7 @@ class DirectiveTests(MqttTestCase):
                           ("mqtt publish", "publish on|off"),
                           ("mqtt payload info", "expected mqtt payload"),
                           ("mqtt payload status x", "bad topic"),
+                          ("mqtt payload time/x x", "bad topic"),
                           (f"mqtt payload devices/{A.upper()} x", "bad topic"),
                           ("mqtt payload info " + "x" * 201, "too long"),
                           ("mqtt sequence", "bad sequence"),

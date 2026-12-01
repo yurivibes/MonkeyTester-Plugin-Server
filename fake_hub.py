@@ -5,7 +5,7 @@ object. It implements the hub protocol (the server firmware's
 docs/hub-protocol.md) sections 1-4 -- mDNS advertisement, `POST /report`, the
 registry/history and the app API -- plus the hub's rule language from
 section 6, so a test runs unchanged against the fake and a real hub. Section
-4a, the app's live MQTT feed, is served by an in-process broker (fake_mqtt.py)
+4a, the live MQTT feed (server time every second + temperatures), is served by an in-process broker (fake_mqtt.py)
 with the `mqtt …` directives of the firmware's docs/mt-control.md.
 
 Standard library only, except `zeroconf` for the mDNS advertisement, which is
@@ -224,7 +224,7 @@ class FakeHub:
                  fw: str = "0.0.0", advertiser_factory=None, log=None,
                  mqtt_port: int | None = FAKE_MQTT_DEFAULT_PORT, mqtt_bind: str | None = None,
                  mqtt_max_clients: int = DEFAULT_MAX_CLIENTS,
-                 offline_check_s: float = OFFLINE_CHECK_S):
+                 offline_check_s: float = OFFLINE_CHECK_S, time_ticks: bool = True):
         self.port = port
         self.bind = bind
         self.address = address or primary_ipv4()
@@ -248,6 +248,7 @@ class FakeHub:
         self.mqtt_bind = mqtt_bind or bind
         self.mqtt_max_clients = mqtt_max_clients
         self.offline_check_s = offline_check_s
+        self.time_ticks = time_ticks     # publish ts/<device>/time every second
         self.broker: Broker | None = None
         self.mqtt_state = "off"          # off | listening | error: …
         self._mqtt_on = True             # `mqtt on|off`
@@ -316,10 +317,19 @@ class FakeHub:
         self._ticker_stop = threading.Event()
         threading.Thread(target=self._ticker, args=(self._ticker_stop,), daemon=True,
                          name="fake-hub-online").start()
+        if self.time_ticks:
+            threading.Thread(target=self._time_ticker, args=(self._ticker_stop,), daemon=True,
+                             name="fake-hub-time").start()
 
     def _ticker(self, stop: threading.Event) -> None:
         while not stop.wait(self.offline_check_s):
             self.tick()
+
+    def _time_ticker(self, stop: threading.Event) -> None:
+        """`time` on every whole second of the host clock (the board ticks on
+        its synced clock's second boundary)."""
+        while not stop.wait(1.0 - (time.time() % 1.0)):
+            self.publish_time()
 
     def _advertise(self, adv) -> None:
         try:
@@ -527,13 +537,13 @@ class FakeHub:
     def _check_topic(rel: str) -> None:
         if len(rel) > MAX_TOPIC_LEN:
             raise ValueError(f"topic too long (max {MAX_TOPIC_LEN})")
-        if rel == "info":
+        if rel in ("info", "time"):
             return
         parts = rel.split("/")
         if len(parts) == 2 and parts[0] == "devices" and MAC_RE.match(parts[1]):
             return
-        raise ValueError(f"bad topic {rel!r} (info or devices/<mac>, mac lower case "
-                         "with colons)")
+        raise ValueError(f"bad topic {rel!r} (info, time or devices/<mac>, mac lower "
+                         "case with colons)")
 
     def _mqtt_publish_topic(self, rel: str, real: bytes) -> None:
         """The server publishing `rel` with its real payload (lock held): the
@@ -568,6 +578,7 @@ class FakeHub:
         now = self.now_mono()
         self._published_info = None
         self._publish_info()
+        self._publish_time()
         for mac in sorted(self._sensors):
             self._publish_device(mac, now)
         for rel in sorted(set(self._mqtt_payloads) - set(self._mqtt_real)):
@@ -580,6 +591,18 @@ class FakeHub:
                 if t.startswith(prefix) and rel not in self._mqtt_real \
                         and rel not in self._mqtt_payloads:
                     self.broker.publish(t, b"", retain=True)
+
+    def publish_time(self) -> None:
+        """One `time` message (the time ticker calls this every second)."""
+        with self._lock:
+            self._publish_time()
+
+    def _publish_time(self) -> None:
+        # the host clock is the fake's synced clock: time_synced is always true,
+        # like /info.json; `mqtt payload time …` imitates an unsynced server
+        payload = json.dumps({"ts_ms": int(self.now_wall() * 1000), "time_synced": True},
+                             separators=(",", ":")).encode()
+        self._mqtt_publish_topic("time", payload)
 
     def _publish_info(self) -> None:
         payload = json.dumps(self.info_json(), separators=(",", ":")).encode()

@@ -4,8 +4,8 @@ The `ESP32-SERVER` device plugin for
 MonkeyTester. It owns
 the **`role: hub`** ESP32 boards plugged into its host — the project's "server"
 boards — drives them over the MT control serial protocol, and runs the **fake
-software server**: a software hub (HTTP API on :8092, the app's live **MQTT
-feed** on :1883, registry, history, rule language, mDNS `tshub-fake`) while no
+software server**: a software hub (HTTP API on :8092, the live **MQTT feed** —
+server clock every second + temperatures, for TimeAppDemo — on :1883, registry, history, rule language, mDNS `tshub-fake`) while no
 hub board is attached, so app tests don't need a second board.
 
 The **server firmware** is product code and lives in its own repo, not here; its `-test`
