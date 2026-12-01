@@ -4,7 +4,9 @@ When no hub board (`role: hub`) is attached, `device=hub` resolves to this
 object. It implements the hub protocol (the server firmware's
 docs/hub-protocol.md) sections 1-4 -- mDNS advertisement, `POST /report`, the
 registry/history and the app API -- plus the hub's rule language from
-section 6, so a test runs unchanged against the fake and a real hub.
+section 6, so a test runs unchanged against the fake and a real hub. Section
+4a, the app's live MQTT feed, is served by an in-process broker (fake_mqtt.py)
+with the `mqtt …` directives of the firmware's docs/mt-control.md.
 
 Standard library only, except `zeroconf` for the mDNS advertisement, which is
 imported when advertising starts.
@@ -30,6 +32,8 @@ from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
+from fake_mqtt import DEFAULT_MAX_CLIENTS, Broker
+
 FAKE_HUB_ID = "tshub-fake"          # device id in the plugin, mDNS instance and hostname
 FAKE_HUB_MAC = "02:00:00:fa:4e:01"  # locally administered: not a real board's MAC
 SERVICE_TYPE = "_tsserver._tcp.local."
@@ -48,6 +52,11 @@ MAX_PATH_LEN = 256
 SOCKET_TIMEOUT_S = 10
 # Every interface on purpose: the sensor board connects over Wi-Fi.
 FAKE_HUB_DEFAULT_BIND = "0.0.0.0"  # nosec B104 - LAN device endpoint by design, see above
+
+FAKE_MQTT_DEFAULT_PORT = 1883      # the board's CONFIG_SERVER_MQTT_PORT default
+TOPIC_ROOT = "ts"                  # ts/<device>/info, ts/<device>/devices/<mac>
+MAX_TOPIC_LEN = 63
+OFFLINE_CHECK_S = 1.0              # how often `online` flips are looked for
 
 MAC_RE = re.compile(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$")
 NUMBER_RE = re.compile(r"^-?\d+(\.\d+)?$")
@@ -102,8 +111,9 @@ def parse_rule(line: str):
     """-> ((method, path), Rule) or ((method, path), None) for `-> normal`.
     Raises ValueError with the reason, like the firmware's `err` reply."""
     words = line.split()
-    if words and words[0] in ("wifi", "mqtt", "report", "temp"):
-        raise ValueError(f"'{words[0]}' is not a hub directive (the fake hub only has HTTP rules)")
+    if words and words[0] in ("wifi", "report", "temp"):
+        raise ValueError(f"'{words[0]}' is not a hub directive on the fake hub (it has "
+                         "HTTP rules and `mqtt …` directives)")
     if len(words) < 4 or words[2] != "->":
         raise ValueError("expected <METHOD> <path> -> <response>")
     method, path = words[0], words[1]
@@ -130,17 +140,20 @@ def parse_rule(line: str):
         status, body = _parse_status(rwords[2:], rest)
         return key, Rule("delay", status, body, delay_ms=int(rwords[1]), text=line)
     if head == "sequence":
-        vals = rwords[1:]
-        if not 1 <= len(vals) <= MAX_SEQUENCE:
-            raise ValueError(f"bad sequence (1-{MAX_SEQUENCE} values)")
-        out = []
-        for v in vals:
-            if not NUMBER_RE.match(v) or not -55 <= float(v) <= 125:
-                raise ValueError(f"bad sequence value {v!r} (a number from -55 to 125)")
-            out.append(float(v))
-        return key, Rule("sequence", values=out, text=line)
+        return key, Rule("sequence", values=parse_values(rwords[1:]), text=line)
     status, body = _parse_status(rwords, resp)
     return key, Rule("status", status, body, text=line)
+
+
+def parse_values(vals: list) -> list:
+    if not 1 <= len(vals) <= MAX_SEQUENCE:
+        raise ValueError(f"bad sequence (1-{MAX_SEQUENCE} values)")
+    out = []
+    for v in vals:
+        if not NUMBER_RE.match(v) or not -55 <= float(v) <= 125:
+            raise ValueError(f"bad sequence value {v!r} (a number from -55 to 125)")
+        out.append(float(v))
+    return out
 
 
 def _replace_temperatures(obj, value):
@@ -201,14 +214,17 @@ class MdnsAdvertiser:
 
 
 class FakeHub:
-    """Hub protocol sections 1-4 + the hub rule language, in one process."""
+    """Hub protocol sections 1-4 and 4a (MQTT) + the hub rule language, in one process."""
 
     id = FAKE_HUB_ID
     mac = FAKE_HUB_MAC
 
     def __init__(self, port: int = 8092, bind: str = FAKE_HUB_DEFAULT_BIND,
                  address: str | None = None,
-                 fw: str = "0.0.0", advertiser_factory=None, log=None):
+                 fw: str = "0.0.0", advertiser_factory=None, log=None,
+                 mqtt_port: int | None = FAKE_MQTT_DEFAULT_PORT, mqtt_bind: str | None = None,
+                 mqtt_max_clients: int = DEFAULT_MAX_CLIENTS,
+                 offline_check_s: float = OFFLINE_CHECK_S):
         self.port = port
         self.bind = bind
         self.address = address or primary_ipv4()
@@ -227,6 +243,21 @@ class FakeHub:
         self.mdns_state = "off"          # off | starting | advertising | error: …
         self.error: str | None = None
         self.active = False
+        # MQTT (section 4a). mqtt_port None = no broker at all.
+        self.mqtt_port = mqtt_port
+        self.mqtt_bind = mqtt_bind or bind
+        self.mqtt_max_clients = mqtt_max_clients
+        self.offline_check_s = offline_check_s
+        self.broker: Broker | None = None
+        self.mqtt_state = "off"          # off | listening | error: …
+        self._mqtt_on = True             # `mqtt on|off`
+        self._mqtt_publish = True        # `mqtt publish on|off`
+        self._mqtt_payloads: dict = {}   # relative topic -> override body (str, "" = empty)
+        self._mqtt_sequence: Rule | None = None
+        self._mqtt_real: dict = {}       # relative topic -> the real payload (bytes)
+        self._published_online: dict = {}  # mac -> `online` last published
+        self._published_info: bytes | None = None
+        self._ticker_stop = threading.Event()
 
     # ── lifecycle ──────────────────────────────────────────────
 
@@ -250,15 +281,45 @@ class FakeHub:
             self.active = True
             threading.Thread(target=self._httpd.serve_forever, daemon=True,
                              name="fake-hub-http").start()
+            self._start_mqtt()
+            txt = {"proto": str(PROTO), "mac": self.mac, "fw": self.fw}
+            if self.broker is not None:
+                txt["mqtt"] = str(self.broker.port)
             self._advertiser = self.advertiser_factory(
-                instance=FAKE_HUB_ID, port=self.port,
-                txt={"proto": str(PROTO), "mac": self.mac, "fw": self.fw},
-                address=self.address)
+                instance=FAKE_HUB_ID, port=self.port, txt=txt, address=self.address)
             self.mdns_state = "starting"
             self._mdns_thread = threading.Thread(target=self._advertise, args=(self._advertiser,),
                                                  daemon=True, name="fake-hub-mdns")
             self._mdns_thread.start()
         self.log(f"fake hub on {self.url} ({self.bind}:{self.port})")
+
+    def _start_mqtt(self) -> None:
+        """Start the broker (lock held). A broker that can't listen leaves HTTP
+        and mDNS working; `mqtt_state` says why and TXT has no `mqtt=`."""
+        if self.mqtt_port is None:
+            return
+        broker = Broker(port=self.mqtt_port, bind=self.mqtt_bind,
+                        max_clients=self.mqtt_max_clients, log=self.log)
+        try:
+            broker.start()
+        except OSError as e:
+            self.mqtt_state = f"error: can't listen on {self.mqtt_bind}:{self.mqtt_port}: {e}"
+            self.log(f"fake hub: {self.mqtt_state}")
+            return
+        broker.set_accepting(self._mqtt_on)
+        self.broker = broker
+        self.mqtt_state = "listening"
+        self.log(f"fake hub: MQTT broker on {self.address}:{broker.port}")
+        self._published_online.clear()
+        self._published_info = None
+        self._publish_all()
+        self._ticker_stop = threading.Event()
+        threading.Thread(target=self._ticker, args=(self._ticker_stop,), daemon=True,
+                         name="fake-hub-online").start()
+
+    def _ticker(self, stop: threading.Event) -> None:
+        while not stop.wait(self.offline_check_s):
+            self.tick()
 
     def _advertise(self, adv) -> None:
         try:
@@ -285,6 +346,11 @@ class FakeHub:
             for r in self._rules.values():
                 r.released.set()  # free held requests
             self.mdns_state = "off"
+            broker, self.broker = self.broker, None
+            self._ticker_stop.set()
+            self.mqtt_state = "off"
+        if broker is not None:
+            broker.stop()
         if thread is not None:
             thread.join(10)
         if adv is not None:
@@ -301,12 +367,27 @@ class FakeHub:
 
     def status(self) -> dict:
         with self._lock:
+            b = self.broker
             return {"proto": 2, "role": "hub", "fake": True, "device": FAKE_HUB_ID,
                     "mac": self.mac, "ip": self.address, "port": self.port, "ssid": "",
-                    "rules": len(self._rules), "sensors": len(self._sensors),
-                    "time_synced": True, "wifi": "on", "mdns": self.mdns_state}
+                    "rules": self._rule_count(), "sensors": len(self._sensors),
+                    "time_synced": True, "wifi": "on", "mdns": self.mdns_state,
+                    "mqtt": "on" if self._mqtt_on else "off",
+                    "mqtt_publish": "on" if self._mqtt_publish else "off",
+                    "mqtt_port": b.port if b is not None else 0,
+                    "mqtt_clients": b.client_count() if b is not None else 0,
+                    "mqtt_state": self.mqtt_state}
+
+    def _rule_count(self) -> int:
+        return (len(self._rules) + len(self._mqtt_payloads)
+                + (1 if self._mqtt_sequence is not None else 0))
 
     def add_rule(self, line: str) -> int:
+        words = line.split()
+        if words and words[0] == "mqtt":
+            with self._lock:
+                self._mqtt_directive(line)
+                return self._rule_count()
         key, rule = parse_rule(line)
         with self._lock:
             old = self._rules.get(key)
@@ -314,39 +395,213 @@ class FakeHub:
                 if old is not None:
                     del self._rules[key]
                     old.released.set()
-                return len(self._rules)
-            if old is None and len(self._rules) >= MAX_RULES:
+                return self._rule_count()
+            if old is None and self._rule_count() >= MAX_RULES:
                 raise ValueError(f"too many rules (max {MAX_RULES})")
             self._rules[key] = rule
             if old is not None:
                 old.released.set()
-            return len(self._rules)
+            return self._rule_count()
 
     def clear(self) -> None:
         with self._lock:
             for r in self._rules.values():
                 r.released.set()
             self._rules.clear()
+            touched = set(self._mqtt_payloads)
+            had_sequence = self._mqtt_sequence is not None
+            was_paused = not self._mqtt_publish
+            self._mqtt_payloads.clear()
+            self._mqtt_sequence = None
+            self._mqtt_publish = True
+            self._set_mqtt_on(True)
+            if was_paused:
+                self._publish_all()
+                return
+            if had_sequence:
+                touched |= {t for t in self._mqtt_real if t.startswith("devices/")}
+            for t in sorted(touched):
+                self._republish(t)
 
     def factory_reset(self) -> None:
         with self._lock:
             self.clear()
-            self._sensors.clear()
-            self._history.clear()
+            for mac in list(self._sensors):
+                self._drop_sensor(mac)
+            self._publish_info()
 
     def forget(self, mac: str) -> bool:
         mac = mac.lower()
         with self._lock:
             if mac not in self._sensors:
                 return False
-            del self._sensors[mac]
-            self._history.pop(mac, None)
+            self._drop_sensor(mac)
+            self._publish_info()
             return True
+
+    def _drop_sensor(self, mac: str) -> None:
+        """Registry + history out, and the retained topic cleared (lock held)."""
+        self._sensors.pop(mac, None)
+        self._history.pop(mac, None)
+        self._published_online.pop(mac, None)
+        self._mqtt_publish_topic(f"devices/{mac}", b"")
 
     def rules(self) -> dict:
         with self._lock:
-            return {f"{m} {p}": r.text.split("->", 1)[1].strip()
-                    for (m, p), r in self._rules.items()}
+            out = {f"{m} {p}": r.text.split("->", 1)[1].strip()
+                   for (m, p), r in self._rules.items()}
+            for t, body in self._mqtt_payloads.items():
+                out[f"mqtt payload {t}"] = body if body else "empty"
+            if self._mqtt_sequence is not None:
+                out["mqtt sequence"] = " ".join(f"{v:g}" for v in self._mqtt_sequence.values)
+            if not self._mqtt_on:
+                out["mqtt"] = "off"
+            if not self._mqtt_publish:
+                out["mqtt publish"] = "off"
+            return out
+
+    # ── MQTT (section 4a) and the `mqtt` directives ────────────
+
+    def topic(self, rel: str) -> str:
+        return f"{TOPIC_ROOT}/{FAKE_HUB_ID}/{rel}"
+
+    def _set_mqtt_on(self, on: bool) -> None:
+        self._mqtt_on = on
+        if self.broker is not None:
+            self.broker.set_accepting(on)
+
+    def _mqtt_directive(self, line: str) -> None:
+        """`mqtt on|off`, `mqtt publish on|off`, `mqtt payload <topic> <body>|empty|normal`,
+        `mqtt sequence <t…>|normal` (lock held). Raises ValueError like the
+        firmware's `err`."""
+        words = line.split()
+        if len(words) < 2:
+            raise ValueError("expected mqtt on|off, publish, payload or sequence")
+        sub = words[1]
+        if sub in ("on", "off") and len(words) == 2:
+            self._set_mqtt_on(sub == "on")
+            return
+        if sub == "publish":
+            if len(words) != 3 or words[2] not in ("on", "off"):
+                raise ValueError("expected mqtt publish on|off")
+            was = self._mqtt_publish
+            self._mqtt_publish = words[2] == "on"
+            if self._mqtt_publish and not was:
+                self._publish_all()
+            return
+        if sub == "sequence":
+            if words[2:] == ["normal"]:
+                if self._mqtt_sequence is not None:
+                    self._mqtt_sequence = None
+                    for t in sorted(t for t in self._mqtt_real if t.startswith("devices/")):
+                        self._republish(t)
+                return
+            values = parse_values(words[2:])
+            if self._mqtt_sequence is None and self._rule_count() >= MAX_RULES:
+                raise ValueError(f"too many rules (max {MAX_RULES})")
+            self._mqtt_sequence = Rule("sequence", values=values, text=line)
+            return
+        if sub == "payload":
+            if len(words) < 4:
+                raise ValueError("expected mqtt payload <topic> <body>|empty|normal")
+            rel = words[2]
+            self._check_topic(rel)
+            body = line.split(None, 3)[3].strip()
+            if body == "normal":
+                if self._mqtt_payloads.pop(rel, None) is not None:
+                    self._republish(rel)
+                return
+            if body == "empty":
+                body = ""
+            elif len(body.encode()) > MAX_BODY_BYTES:
+                raise ValueError(f"payload too long (max {MAX_BODY_BYTES} bytes)")
+            if rel not in self._mqtt_payloads and self._rule_count() >= MAX_RULES:
+                raise ValueError(f"too many rules (max {MAX_RULES})")
+            self._mqtt_payloads[rel] = body
+            self._republish(rel)
+            return
+        raise ValueError(f"unknown mqtt directive {sub!r} "
+                         "(on, off, publish, payload or sequence)")
+
+    @staticmethod
+    def _check_topic(rel: str) -> None:
+        if len(rel) > MAX_TOPIC_LEN:
+            raise ValueError(f"topic too long (max {MAX_TOPIC_LEN})")
+        if rel == "info":
+            return
+        parts = rel.split("/")
+        if len(parts) == 2 and parts[0] == "devices" and MAC_RE.match(parts[1]):
+            return
+        raise ValueError(f"bad topic {rel!r} (info or devices/<mac>, mac lower case "
+                         "with colons)")
+
+    def _mqtt_publish_topic(self, rel: str, real: bytes) -> None:
+        """The server publishing `rel` with its real payload (lock held): the
+        directives decide what actually goes out."""
+        if real:
+            self._mqtt_real[rel] = real
+        else:
+            self._mqtt_real.pop(rel, None)
+        self._republish(rel)
+
+    def _republish(self, rel: str) -> None:
+        """Publish what `rel` should read now (lock held)."""
+        if self.broker is None or not self._mqtt_publish:
+            return
+        if rel in self._mqtt_payloads:
+            payload = self.fill(self._mqtt_payloads[rel]).encode()
+        else:
+            payload = self._mqtt_real.get(rel, b"")
+            if payload and rel.startswith("devices/") and self._mqtt_sequence is not None:
+                try:
+                    obj = json.loads(payload)
+                except ValueError:
+                    obj = None
+                if isinstance(obj, dict):
+                    _replace_temperatures(obj, self._mqtt_sequence.next_value())
+                    payload = json.dumps(obj, separators=(",", ":")).encode()
+        self.broker.publish(self.topic(rel), payload, retain=True)
+
+    def _publish_all(self) -> None:
+        """Every topic with its current payload (lock held): broker start,
+        `mqtt publish on`, `clear` after a pause."""
+        now = self.now_mono()
+        self._published_info = None
+        self._publish_info()
+        for mac in sorted(self._sensors):
+            self._publish_device(mac, now)
+        for rel in sorted(set(self._mqtt_payloads) - set(self._mqtt_real)):
+            self._republish(rel)  # overrides for topics the server has no data for
+        if self.broker is not None:
+            # retained topics that went away while publishing was paused
+            prefix = self.topic("")
+            for t in self.broker.retained():
+                rel = t[len(prefix):]
+                if t.startswith(prefix) and rel not in self._mqtt_real \
+                        and rel not in self._mqtt_payloads:
+                    self.broker.publish(t, b"", retain=True)
+
+    def _publish_info(self) -> None:
+        payload = json.dumps(self.info_json(), separators=(",", ":")).encode()
+        if payload != self._published_info or self.broker is None:
+            self._published_info = payload
+            self._mqtt_publish_topic("info", payload)
+
+    def _publish_device(self, mac: str, now_mono: float) -> None:
+        e = self._sensors[mac]
+        entry = self._entry_json(e, now_mono)
+        self._published_online[mac] = entry["online"]
+        self._mqtt_publish_topic(f"devices/{mac}",
+                                 json.dumps(entry, separators=(",", ":")).encode())
+
+    def tick(self) -> None:
+        """Republish every sensor whose `online` turned false since its last
+        publish (the ticker thread calls this every OFFLINE_CHECK_S)."""
+        with self._lock:
+            now = self.now_mono()
+            for mac, e in list(self._sensors.items()):
+                if self._published_online.get(mac) and not self._online(e, now):
+                    self._publish_device(mac, now)
 
     # ── registry ───────────────────────────────────────────────
 
@@ -380,8 +635,7 @@ class FakeHub:
                     return 507, {"error": "registry full"}
                 victim = min(offline, key=lambda e: e["last_mono"])
                 self.log(f"fake hub: registry full, evicting {victim['mac']}")
-                del self._sensors[victim["mac"]]
-                self._history.pop(victim["mac"], None)
+                self._drop_sensor(victim["mac"])
             self._sensors[mac] = {
                 "mac": mac, "device": r.get("device", ""), "ip": r.get("ip", ""),
                 "fw": r.get("fw", ""), "interval_s": r["interval_s"],
@@ -394,6 +648,8 @@ class FakeHub:
                 hist.move_to_end(minute)
                 for m in [m for m in hist if m <= minute - HISTORY_POINTS]:
                     del hist[m]
+            self._publish_device(mac, now_mono)
+            self._publish_info()
         return 200, {"ok": True}
 
     def devices_json(self) -> list:
@@ -423,8 +679,10 @@ class FakeHub:
     def info_json(self) -> dict:
         with self._lock:
             n = len(self._sensors)
+            mqtt = self.broker.port if self.broker is not None else 0
         return {"proto": PROTO, "role": "hub", "device": FAKE_HUB_ID, "mac": self.mac,
-                "fw": self.fw, "ip": self.address, "time_synced": True, "sensors": n}
+                "fw": self.fw, "ip": self.address, "time_synced": True, "sensors": n,
+                "mqtt": mqtt}
 
     # ── HTTP ───────────────────────────────────────────────────
 

@@ -46,6 +46,10 @@ Environment:
                      endpoint with no file, flash or subprocess access)
   ESP32_FAKE_HUB_ADDR  IPv4 the fake hub advertises over mDNS and reports as its
                      `ip` (default: the address of the default-route interface)
+  ESP32_FAKE_HUB_MQTT_PORT  the fake hub's MQTT broker port, the app's live feed
+                     (default 1883, 0 = any free port, `off` = no broker); it
+                     listens on ESP32_FAKE_HUB_BIND and is advertised in mDNS
+                     TXT `mqtt=` and /info.json `mqtt`
   ESP32_LOCK_DIR     per-node console-lock files shared with the ESP32-SENSOR
                      plugin (default /tmp/mt-esp32-locks)
   ESP32_ROLE_CACHE   JSON {board key -> role} shared with the ESP32-SENSOR
@@ -114,6 +118,15 @@ def _env_int(name, default):
         return int(os.environ.get(name, default))
     except ValueError:
         return default
+
+
+def _env_mqtt_port():
+    """ESP32_FAKE_HUB_MQTT_PORT: a port (default 1883, 0 = any free one) or
+    `off` (no broker: the fake serves HTTP only)."""
+    raw = (os.environ.get("ESP32_FAKE_HUB_MQTT_PORT") or "").strip().lower()
+    if raw == "off":
+        return None
+    return _env_int("ESP32_FAKE_HUB_MQTT_PORT", 1883) if raw else 1883
 
 
 def _lock_name(port: str) -> str:
@@ -378,7 +391,7 @@ class Esp32Plugin(Plugin):
                  open_serial=None, firmware_root=None, rescan=True,
                  fake_hub_mode=None, fake_hub_port=None, fake_hub_bind=None,
                  fake_hub_address=None, mdns_advertiser=None, log=None,
-                 lock_dir=None, role_cache=None):
+                 lock_dir=None, role_cache=None, fake_mqtt_port=None):
         super().__init__()
         if os.environ.get("PLUGIN_UPLOAD_DIR"):
             self.uploads = Uploads(os.environ["PLUGIN_UPLOAD_DIR"])
@@ -418,6 +431,10 @@ class Esp32Plugin(Plugin):
                 bind=fake_hub_bind or os.environ.get("ESP32_FAKE_HUB_BIND")
                 or FAKE_HUB_DEFAULT_BIND,
                 address=fake_hub_address or os.environ.get("ESP32_FAKE_HUB_ADDR") or None,
+                # the app's live feed (server-protocol.md 4a); LAN on purpose too:
+                # the phone connects over Wi-Fi
+                mqtt_port=fake_mqtt_port if fake_mqtt_port is not None
+                else _env_mqtt_port(),
                 fw=VERSION, advertiser_factory=mdns_advertiser,
                 log=log or (lambda m: print(m, flush=True)))
         self._actions = self._build_actions()
@@ -735,7 +752,9 @@ class Esp32Plugin(Plugin):
                 "details": {"role": "hub", "fake": True, "mac": hub.mac, "url": hub.url,
                             "device": st["device"], "ip": st["ip"], "port": st["port"],
                             "sensors": st["sensors"], "rules": st["rules"],
-                            "mdns": st["mdns"]}}
+                            "mdns": st["mdns"], "mqtt_port": st["mqtt_port"],
+                            "mqtt_state": st["mqtt_state"],
+                            "mqtt_clients": st["mqtt_clients"]}}
 
     def close(self) -> None:
         if self.fake_hub is not None:

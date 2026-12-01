@@ -24,6 +24,7 @@ intended setting.
 |---|---|---|---|
 | Plugin API | :8093 | `127.0.0.1` | `X-Plugin-Token` (mandatory off loopback) |
 | Fake hub (hub protocol) | :8092 | `0.0.0.0` (by design) | none, like the firmware |
+| Fake hub MQTT broker (app feed) | :1883 | `ESP32_FAKE_HUB_BIND` (by design) | none, like the firmware's broker |
 
 **The defaults are identical in MonkeyTester-Plugin-Esp32 and
 MonkeyTester-Plugin-Server** (same `PLUGIN_BIND` default, same token rule, same
@@ -118,10 +119,18 @@ What limits the exposure:
   (MAC format, types). Every connection has a 10 s socket timeout.
 - Rule-driven `hang`/`delay` responses are bounded (120 s / 60 s) and released
   when a rule is cleared.
+- The MQTT broker (`fake_mqtt.py`, standard library) has the same reach: a
+  retained-message table and nothing else. Clients are **read-only**: whatever
+  they publish is acknowledged and dropped, so a LAN client can't change what
+  the app sees. At most 4 clients (`CONFIG_SERVER_MQTT_MAX_CLIENTS` on the
+  board), packets over 4 KiB close the connection, CONNECT must arrive within
+  10 s, keep-alive is enforced (1.5 x), and each client has a bounded send queue
+  — one that stops reading is dropped instead of stalling the publisher.
 
 What someone on the LAN can still do to it: register fake sensors (up to 16),
-read the registry, `DELETE /devices/<mac>`, or hold connections open — the same
-things they could do to a real server board. Turn it off with
+read the registry (over HTTP or MQTT), `DELETE /devices/<mac>`, take up the 4
+MQTT client slots, or hold connections open — the same things they could do to
+a real server board. `ESP32_FAKE_HUB_MQTT_PORT=off` turns the broker off alone. Turn it off with
 `ESP32_FAKE_HUB=off` when no test needs it, or bind it to the host's Wi-Fi
 address only with `ESP32_FAKE_HUB_BIND`.
 
