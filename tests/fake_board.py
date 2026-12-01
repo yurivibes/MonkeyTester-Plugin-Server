@@ -57,11 +57,15 @@ class FakeFirmware:
 
     hub_host = "tshub-fake.local:8092"
     last_report = "ok"
+    # hub: its station lease and network ("" = no lease, like the firmware's
+    # status right after boot or when Wi-Fi is down)
+    hub_ip = "192.168.125.20"
+    hub_ssid = "Home"
 
     def status(self):
         if self.role == "hub":
             return {"proto": 2, "role": "hub", "device": "tshub-" + self.mac.replace(":", "")[6:],
-                    "mac": self.mac, "ip": "192.168.125.20", "ssid": "Home",
+                    "mac": self.mac, "ip": self.hub_ip, "ssid": self.hub_ssid,
                     "rules": len(self.rules), "sensors": len(self.sensors),
                     "time_synced": True, "wifi": self.wifi}
         name = "BJF-" + self.mac.replace(":", "")[6:]
