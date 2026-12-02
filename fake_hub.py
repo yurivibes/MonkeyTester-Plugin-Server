@@ -542,7 +542,7 @@ class FakeHub:
             out = {f"{m} {p}": r.text.split("->", 1)[1].strip()
                    for (m, p), r in self._rules.items()}
             for t, body in self._mqtt_payloads.items():
-                out[f"mqtt payload {t}"] = body if body else "empty"
+                out[f"mqtt payload {self.topic(t)}"] = body if body else "empty"
             if self._mqtt_sequence is not None:
                 out["mqtt sequence"] = " ".join(f"{v:g}" for v in self._mqtt_sequence.values)
             if not self._mqtt_on:
@@ -613,8 +613,7 @@ class FakeHub:
         if sub == "payload":
             if len(words) < 4:
                 raise ValueError("expected mqtt payload <topic> <body>|empty|normal")
-            rel = words[2]
-            self._check_topic(rel)
+            rel = self._relative_topic(words[2])
             body = line.split(None, 3)[3].strip()
             if body == "normal":
                 if self._mqtt_payloads.pop(rel, None) is not None:
@@ -632,17 +631,31 @@ class FakeHub:
         raise ValueError(f"unknown mqtt directive {sub!r} "
                          "(on, off, publish, payload or sequence)")
 
-    @staticmethod
-    def _check_topic(rel: str) -> None:
-        if len(rel) > MAX_TOPIC_LEN:
+    def _relative_topic(self, topic: str) -> str:
+        """A directive names the WHOLE topic (`ts/tshub-fake/time`, or
+        `ts/{device}/time` to work on any server) -> the part after
+        `ts/<device>/`."""
+        full = topic.replace("{device}", FAKE_HUB_ID)
+        if len(full) > MAX_TOPIC_LEN:
             raise ValueError(f"topic too long (max {MAX_TOPIC_LEN})")
+        prefix = self.topic("")
+        if not full.startswith(prefix):
+            raise ValueError(f"bad topic {topic!r}: write the whole topic, {prefix}info, "
+                             f"{prefix}time or {prefix}devices/<mac> "
+                             "(or ts/{device}/…)")
+        rel = full[len(prefix):]
+        self._check_topic(rel, full)
+        return rel
+
+    @staticmethod
+    def _check_topic(rel: str, full: str) -> None:
         if rel in ("info", "time"):
             return
         parts = rel.split("/")
         if len(parts) == 2 and parts[0] == "devices" and MAC_RE.match(parts[1]):
             return
-        raise ValueError(f"bad topic {rel!r} (info, time or devices/<mac>, mac lower "
-                         "case with colons)")
+        raise ValueError(f"bad topic {full!r} (…/info, …/time or …/devices/<mac>, mac "
+                         "lower case with colons)")
 
     def _mqtt_publish_topic(self, rel: str, real: bytes) -> None:
         """The server publishing `rel` with its real payload (lock held): the
