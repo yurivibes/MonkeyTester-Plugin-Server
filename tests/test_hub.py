@@ -84,7 +84,7 @@ class HubClient:
 def start_hub(test):
     FakeAdvertiser.instances = []
     hub = FakeHub(port=0, bind="127.0.0.1", address="127.0.0.1", fw="9.9.9",
-                  advertiser_factory=FakeAdvertiser)
+                  advertiser_factory=FakeAdvertiser, mqtt_port=0, time_ticks=False)
     hub.start()
     test.addCleanup(hub.stop)
     return hub
@@ -237,7 +237,7 @@ class RoleTests(unittest.TestCase):
         plugin = Esp32Plugin(ports=[], rescan=False, fake_hub_mode="auto",
                              fake_hub_port=s.getsockname()[1], fake_hub_bind="127.0.0.1",
                              fake_hub_address="127.0.0.1", mdns_advertiser=FakeAdvertiser,
-                             log=lambda m: None)
+                             log=lambda m: None, fake_mqtt_port=0)
         self.addCleanup(plugin.close)
         self.assertFalse(plugin.fake_hub.active)
         self.assertIn("fake hub: can't listen", plugin.device_error())
@@ -461,7 +461,8 @@ class FakeHubApiTests(unittest.TestCase):
         self.c.post_report()
         self.assertEqual(self.c.get("/info.json"), (200, {
             "proto": 1, "role": "hub", "device": "tshub-fake", "mac": FAKE_HUB_MAC,
-            "fw": "9.9.9", "ip": "127.0.0.1", "time_synced": True, "sensors": 1}))
+            "fw": "9.9.9", "ip": "127.0.0.1", "time_synced": True, "sensors": 1,
+            "mqtt": self.hub.status()["mqtt_port"]}))
 
     def test_report_registers_and_devices_lists_sorted(self):
         self.assertEqual(self.c.get("/devices"), (200, []))
@@ -571,11 +572,11 @@ class FakeHubApiTests(unittest.TestCase):
         self.c.post_report(mac=mac)  # a running sensor re-registers
         self.assertEqual(len(self.c.get(f"/devices/{mac}/history")[1]["readings"]), 1)
 
-    def test_epoch_ms_from_the_host_clock(self):
-        hub = start_hub(self)  # real clocks
+    def test_epoch_ms_from_the_mock_clock_never_the_host(self):
+        hub = start_hub(self)  # no test Clock: the hub's own (mock) clock
         HubClient(hub).post_report()
         seen = HubClient(hub).get("/devices")[1][0]["last_seen_ms"]
-        self.assertLess(abs(seen - time.time() * 1000), 5000)
+        self.assertEqual(seen, fake_hub.MOCK_CLOCK_DEFAULT_MS)
 
 
 # ───────────────────────────── hub rule language ─────────────────────────────
@@ -593,7 +594,7 @@ class FakeHubRuleTests(unittest.TestCase):
         self.assertEqual((code, ctype), (200, "application/json"))
         self.assertEqual((body["device"], body["mac"], body["ip"]),
                          ("tshub-fake", FAKE_HUB_MAC, "127.0.0.1"))
-        self.assertLess(abs(body["ts"] - time.time() * 1000), 5000)
+        self.assertEqual(body["ts"], fake_hub.MOCK_CLOCK_DEFAULT_MS)  # mock clock
         self.hub.add_rule("GET /devices -> 503 hub busy")
         self.assertEqual(self.c.call("GET", "/devices"), (503, "hub busy", "text/plain"))
         self.hub.add_rule("GET /devices -> 204")
@@ -714,7 +715,8 @@ class MdnsTests(unittest.TestCase):
         hub = start_hub(self)
         adv = FakeAdvertiser.instances[-1]
         self.assertEqual(adv.kw, {"instance": "tshub-fake", "port": hub.port,
-                                  "txt": {"proto": "1", "mac": FAKE_HUB_MAC, "fw": "9.9.9"},
+                                  "txt": {"proto": "1", "mac": FAKE_HUB_MAC, "fw": "9.9.9",
+                                          "mqtt": str(hub.status()["mqtt_port"])},
                                   "address": "127.0.0.1"})
         end = time.time() + 2
         while hub.mdns_state != "advertising" and time.time() < end:
@@ -732,7 +734,8 @@ class MdnsTests(unittest.TestCase):
             def start(self):
                 raise RuntimeError("no multicast")
 
-        hub = FakeHub(port=0, bind="127.0.0.1", address="127.0.0.1", advertiser_factory=Broken)
+        hub = FakeHub(port=0, bind="127.0.0.1", address="127.0.0.1", advertiser_factory=Broken,
+                      mqtt_port=0)
         hub.start()
         self.addCleanup(hub.stop)
         end = time.time() + 2
@@ -857,20 +860,34 @@ class FakeHubLimitsTests(unittest.TestCase):
     def test_no_file_or_process_access(self):
         import ast
         import fake_hub
-        with open(fake_hub.__file__) as f:
+        import fake_mqtt
+        for mod in (fake_hub, fake_mqtt):
+            with open(mod.__file__) as f:
+                tree = ast.parse(f.read())
+            imported = set()
+            for n in ast.walk(tree):
+                if isinstance(n, ast.Import):
+                    imported |= {a.name.split(".")[0] for a in n.names}
+                elif isinstance(n, ast.ImportFrom) and n.module:
+                    imported.add(n.module.split(".")[0])
+            for banned in ("subprocess", "os", "shutil", "pathlib", "esp32_plugin", "board"):
+                self.assertNotIn(banned, imported, mod.__name__)
+            calls = {n.func.id for n in ast.walk(tree)
+                     if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+            for banned in ("open", "exec", "eval", "__import__"):
+                self.assertNotIn(banned, calls, mod.__name__)
+
+    def test_fake_server_never_reads_the_host_wall_clock(self):
+        """The fake serves only mock time (user rule): no time.time / datetime.now."""
+        import ast
+        import fake_hub
+        with open(str(fake_hub.__file__)) as f:
             tree = ast.parse(f.read())
-        imported = set()
-        for n in ast.walk(tree):
-            if isinstance(n, ast.Import):
-                imported |= {a.name.split(".")[0] for a in n.names}
-            elif isinstance(n, ast.ImportFrom) and n.module:
-                imported.add(n.module.split(".")[0])
-        for banned in ("subprocess", "os", "shutil", "pathlib", "esp32_plugin", "board"):
-            self.assertNotIn(banned, imported)
-        calls = {n.func.id for n in ast.walk(tree)
-                 if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
-        for banned in ("open", "exec", "eval", "__import__"):
-            self.assertNotIn(banned, calls)
+        attrs = {f"{n.value.id}.{n.attr}" for n in ast.walk(tree)
+                 if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name)}
+        for banned in ("time.time", "time.time_ns", "datetime.now", "datetime.utcnow",
+                       "datetime.today", "date.today", "time.localtime", "time.gmtime"):
+            self.assertNotIn(banned, attrs)
 
 
 if __name__ == "__main__":

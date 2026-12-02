@@ -51,22 +51,48 @@ nothing there.
 
 When no hub board is attached, the plugin runs the server in software so app
 tests don't need a board. It implements the server firmware's `docs/server-protocol.md`
-sections 1-4 and the server rule language from `docs/mt-control.md`, on the
-plugin's host:
+sections 1-4 and 4a (MQTT) and the server rule language from
+`docs/mt-control.md` (including its `mqtt` directives), on the plugin's host:
 
 - **HTTP** on `0.0.0.0:8092` (`ESP32_FAKE_HUB_PORT`, `ESP32_FAKE_HUB_BIND`; LAN on purpose, the sensor board connects over Wi-Fi; bodies over 4 KiB are a 413, see SECURITY.md):
   `POST /report`, `GET /info.json`, `GET /devices`, `GET /devices/<mac>`,
   `GET /devices/<mac>/history`, `DELETE /devices/<mac>`. Phones and real sensors
   on the LAN must be able to reach this port.
+- **MQTT** broker on `:1883` (`ESP32_FAKE_HUB_MQTT_PORT`, same bind as HTTP;
+  `0` = any free port, `off` = none) — the app's live feed. MQTT 3.1.1, no auth,
+  at most 4 clients, QoS 0, everything retained; the fake hub is the only
+  publisher (clients' publishes are dropped):
+  - `mt/system/info` — the `/info.json` object (its `mqtt` field is the
+    broker port), republished when it changes;
+  - `mt/system/time` — **off by default** (nothing published, no retained
+    message). Once a test sets the clock (`clock …`, below):
+    `{"time":"10:22PM"}` (12 h, no leading zero, UTC) from the **mock clock**
+    every second; the app shows the string exactly as sent
+    (TimeAppDemo's clock). A `mqtt payload mt/system/time …` override is sent
+    every second even while time is off;
+  - `mt/device/<mac>` — the `/devices/<mac>` entry, on every report,
+    when the sensor goes offline, and at broker start; an **empty** retained
+    payload when it is forgotten, evicted or factory-reset.
+
+  If the port is taken, HTTP and mDNS keep working, `details.mqtt_state` in
+  `/devices` says why and TXT has no `mqtt=`. `details.mqtt_clients` shows how
+  many clients (the app) are connected.
 - **mDNS:** `_tsserver._tcp`, instance and hostname `tshub-fake`, TXT `proto=1`,
-  `mac=02:00:00:fa:4e:01`, `fw=<plugin version>`, on one IPv4 address: the
+  `mac=02:00:00:fa:4e:01`, `fw=<plugin version>`, `mqtt=<broker port>`, on one IPv4 address: the
   default-route interface's, or `ESP32_FAKE_HUB_ADDR`. Needs python `zeroconf`
   (in the flake; `pip install zeroconf` otherwise). If advertising fails, HTTP
   keeps working and `details.mdns` in `/devices` says why.
+- **Mock clock — the fake never serves the host's real time.** Every wall-clock
+  value it serves (the `time` topic, `last_seen_ms`, history `ts_ms`, `{ts_ms}`
+  in rule bodies) comes from a clock that starts **frozen at
+  2026-01-01T00:00:00Z** and changes only when a test sets it (`clock`, below).
+  `online` / `age_s` still use real elapsed time, so sensors go offline as on
+  a board. `time_synced` is always true. A real server board keeps its SNTP
+  clock and rejects `clock`.
 - Registry of 16 sensors keyed by MAC (evicts the one offline longest; 507 when
   all 16 are online), per-minute history (180 points, last good reading of each
   minute), `online` while the last report is younger than
-  `max(3 × interval_s, 15 s)`, epoch-ms times from the host clock
+  `max(3 × interval_s, 15 s)`, epoch-ms times from the mock clock
   (`time_synced` is always true). Everything lives in memory: restarting the
   plugin empties it.
 
@@ -133,6 +159,60 @@ one rule). On the fake server the plugin applies the same rule language itself
 `sequence <t1> …`, `normal`; `{device}` `{mac}` `{ip}` `{ts_ms}` substituted;
 `sequence` replaces every `temperature_c` with the next value; `hang` holds the
 request up to 120 s; a rule for `POST /report` replaces the real handler).
+
+### MQTT directives (the app's live feed)
+
+Same lines on a hub board and on the fake server (firmware `docs/mt-control.md`,
+"MQTT"). `<topic>` is the **whole topic**: `mt/system/time`, `mt/system/info`
+or `mt/device/<mac>` — the same on the fake and on a board.
+
+| Line | Effect |
+|---|---|
+| `mqtt off` / `mqtt on` | Broker drops every client and refuses new ones (the app sees the server vanish; HTTP keeps working) / accepts again |
+| `mqtt publish off` / `on` | Broker stays up, nothing new is published, `time` ticks included (the app stays connected, its clock and readings freeze) / publish again and catch up |
+| `mqtt payload <topic> <body>` | Publish `<body>` (retained, placeholders as in HTTP bodies, ≤ 200 bytes, need not be JSON) now and every time the server would publish that topic; works for a MAC the server has never seen |
+| `mqtt payload mt/system/time {"time":"10:22PM"}` | A `time` override is re-sent every second, even while time is off: the app shows `10:22PM` |
+| `mqtt payload <topic> empty` | Zero-byte retained payload: the app sees the sensor removed (the registry is untouched) |
+| `mqtt payload <topic> normal` | Drop the override and republish the real payload |
+| `mqtt sequence <t1> …` / `normal` | Every published `devices/<mac>` message gets the next value as `temperature_c` (`ok` true), wrapping; registry and history stay real |
+
+Overrides count toward the 16-rule limit; `clear` drops them all, turns the
+broker and publishing back on and republishes the real payloads.
+
+### Mock clock (fake server only)
+
+| Line | Effect |
+|---|---|
+| `clock 2026-06-01T12:00:00Z` | Set the clock (UTC, optional `.mmm`; or epoch ms), **frozen** there |
+| `clock 2026-06-01T12:00:00Z tick` | Set it and let it run: +1 s per real second (`time` carries whole seconds) |
+| `clock frozen` / `clock tick` | Stop / start it at the current mock time |
+| `clock off` | Stop publishing `mt/system/time` (the retained message is cleared); the clock keeps its value and still drives the other timestamps |
+| `clock normal` | Back to the default: off, clock at 2026-01-01T00:00:00Z frozen |
+
+**`mt/system/time` is off by default.** Every `clock` line except `off` and
+`normal` turns it on, and the new time goes out at once. `clear` (and
+`factory-reset`) turn it off and restore the default clock. `/devices` shows
+`details.time` (`on`/`off`), `details.clock` and `clock_mode`.
+
+```
+ESP32-SERVER: expect
+  clock 2026-06-01T23:59:58Z tick
+END
+# …the app shows 23:59:58, 23:59:59, 00:00:00 (June 2)…
+```
+
+```
+ESP32-SERVER: expect
+  mqtt payload mt/device/7c:df:a1:a4:8f:44 {"mac":"7c:df:a1:a4:8f:44","online":true,"temperature_c":-3,"ok":true,"err":0}
+  mqtt payload mt/system/time {"time":"10:22PM"}
+END
+ESP32-SERVER: expect
+  mqtt sequence 17 18 19
+END
+ESP32-SERVER: expect
+  mqtt off
+END
+```
 
 ### The hub must be on the network
 

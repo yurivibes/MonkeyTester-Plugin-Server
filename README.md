@@ -4,9 +4,9 @@ The `ESP32-SERVER` device plugin for
 MonkeyTester. It owns
 the **`role: hub`** ESP32 boards plugged into its host — the project's "server"
 boards — drives them over the MT control serial protocol, and runs the **fake
-software server**: a software hub (HTTP API on :8092, registry, history, rule
-language, mDNS `tshub-fake`) while no hub board is attached, so app tests don't
-need a second board.
+software server**: a software hub (HTTP API on :8092, the live **MQTT feed** —
+server clock every second + temperatures, for TimeAppDemo — on :1883, registry, history, rule language, mDNS `tshub-fake`) while no
+hub board is attached, so app tests don't need a second board.
 
 The **server firmware** is product code and lives in its own repo, not here; its `-test`
 builds include MT control. Build it there and flash the `result/` into a board
@@ -31,7 +31,8 @@ firmware's `…-test` builds include; the server protocol is
 MonkeyTester ──HTTP (plugin API)──► esp32_plugin.py :8093 (Linux or macOS)
                                      ├── esptool ───────────► flash
                                      ├── serial (MT control) ► ESP32 server boards
-                                     └── fake server :8092 + mDNS tshub-fake (no server board attached)
+                                     └── fake server :8092 HTTP + :1883 MQTT broker
+                                         + mDNS tshub-fake (no server board attached)
 ```
 
 ## Install
@@ -116,9 +117,15 @@ nix run                          # plugin on 127.0.0.1:8093 (fake server on 0.0.
 ```
 
 Check it with `curl localhost:8093/health`, `curl localhost:8093/devices` and
-`curl localhost:8092/info.json`. The fake server's port must be reachable from
-the LAN (phones and real sensors connect to it): open TCP 8092 and mDNS (UDP
-5353) in the host firewall. Its settings:
+`curl localhost:8092/info.json`; watch the MQTT feed with
+`mosquitto_sub -h localhost -p 1883 -t 'mt/#' -v`. The fake server's ports must
+be reachable from the LAN (phones and real sensors connect to it): open TCP 8092,
+TCP 1883 and mDNS (UDP 5353) in the host firewall. If something else on the host
+already listens on 1883 (a mosquitto started with the sensor firmware's
+`nix run .#broker`), the fake's broker can't start: HTTP keeps working,
+`details.mqtt_state` says why and mDNS carries no `mqtt=` — set
+`ESP32_FAKE_HUB_MQTT_PORT` to another port (the app reads it from mDNS). Its
+settings:
 
 | Variable | Default | |
 |---|---|---|
@@ -126,6 +133,7 @@ the LAN (phones and real sensors connect to it): open TCP 8092 and mDNS (UDP
 | `ESP32_FAKE_HUB_PORT` | `8092` | HTTP port |
 | `ESP32_FAKE_HUB_BIND` | `0.0.0.0` | listen address (LAN on purpose: the sensor board connects over Wi-Fi) |
 | `ESP32_FAKE_HUB_ADDR` | default-route IPv4 | the address advertised over mDNS and reported as the server's `ip` |
+| `ESP32_FAKE_HUB_MQTT_PORT` | `1883` | MQTT broker port (listens on `ESP32_FAKE_HUB_BIND`); `0` = any free port, `off` = no broker |
 
 Every environment variable is listed at the top of `esp32_plugin.py`, including
 `ESP32_LOCK_DIR` (default `/tmp/mt-esp32-locks`) and `ESP32_ROLE_CACHE`
@@ -167,11 +175,13 @@ route with the saved token, so the browser never talks to the plugin. Try it
 with `curl -s localhost:8093/docs`. `nix run` and the systemd/launchd units
 run from the repo source, so README.md always ships with them.
 
-The fake server (:8092) is the exception: it keeps listening on every interface
-(`ESP32_FAKE_HUB_BIND`, default `0.0.0.0`) because the real sensor board and the
-phone reach it over Wi-Fi, just like a real server board. It speaks only the hub
-protocol (no token, like the firmware), keeps its state in memory and can't touch
-files, serial ports or esptool; request bodies are capped at 4 KiB. See
+The fake server (:8092 HTTP, :1883 MQTT) is the exception: it keeps listening on
+every interface (`ESP32_FAKE_HUB_BIND`, default `0.0.0.0`) because the real
+sensor board and the phone reach it over Wi-Fi, just like a real server board. It
+speaks only the hub protocol (no token, like the firmware), keeps its state in
+memory and can't touch files, serial ports or esptool; request bodies and MQTT
+packets are capped at 4 KiB, MQTT clients at 4, and what clients publish is
+dropped. See
 [SECURITY.md](SECURITY.md).
 
 `flash` only reads firmware from `ESP32_FIRMWARE_ROOT` (default: the working
@@ -253,7 +263,9 @@ In short:
   `nix build .#firmware-c3-release-test` in the server firmware.
 - **expect** is a relay on a board (the rule language belongs to the firmware,
   its `docs/server-protocol.md` + `docs/mt-control.md`); on the fake
-  server the plugin applies the hub rule language itself.
+  server the plugin applies the hub rule language itself, including the
+  `mqtt …` directives that drive the app's live feed (broker down, publishing
+  frozen, a topic's payload replaced, a `sequence` of readings).
 - **forget** makes the server (real or fake) drop one sensor from its registry
   and history, like `DELETE /devices/<mac>`.
 - **factory-reset** erases the registry, history and rules and reboots.
@@ -270,6 +282,7 @@ itself couldn't do it (bad firmware dir, esptool failure, port gone).
 | `docs_page.py` | Renders README.md into the `GET /docs` HTML page. Shared verbatim by every MonkeyTester plugin; don't edit the copy here. |
 | `security.py` | Bind/token policy and request-input validators (MAC, serial port, job/upload ids, contained paths); identical in both ESP32 plugin repos. See [SECURITY.md](SECURITY.md). |
 | `esp32_plugin.py` | Board discovery, role ownership, actions, flashing, the fake server, `main()` |
-| `fake_hub.py` | The fake server: hub HTTP API, registry/history, rule language, mDNS |
+| `fake_hub.py` | The fake server: hub HTTP API, MQTT topics and `mqtt` directives, registry/history, rule language, mDNS |
+| `fake_mqtt.py` | The fake server's MQTT 3.1.1 broker (standard library; the hub is its only publisher) |
 | `board.py` | One board on one serial port: its transport (`port_kind`: UART bridge or native USB-Serial-JTAG), reader thread, MT control, reset |
-| `tests/` | Contract and action tests with fake boards (`fake_board.py`) and the fake server; `test_hub.py` covers the server roles, the fake server and the split ownership |
+| `tests/` | Contract and action tests with fake boards (`fake_board.py`) and the fake server; `test_hub.py` covers the server roles, the fake server and the split ownership; `test_mqtt.py` the MQTT feed and directives through a real client (`mqtt_client.py`) |

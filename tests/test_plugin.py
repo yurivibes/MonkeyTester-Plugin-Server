@@ -89,7 +89,7 @@ class Harness:
         self.plugin = Esp32Plugin(ports=list(ports), rescan=False,
                                   firmware_root=firmware_root or tempfile.gettempdir(), fake_hub_mode=fake_hub,
                                   lock_dir=lock_dir, role_cache=role_cache,
-                                  fake_hub_port=0, fake_hub_bind="127.0.0.1",
+                                  fake_hub_port=0, fake_hub_bind="127.0.0.1", fake_mqtt_port=0,
                                   fake_hub_address="127.0.0.1",
                                   mdns_advertiser=FakeAdvertiser, log=lambda m: None)
         self.server = PluginServer(self.plugin, "127.0.0.1", 0, token)
