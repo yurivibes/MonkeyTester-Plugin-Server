@@ -43,6 +43,29 @@ anything; that section is the single source for them. In short:
   implements server-protocol.md sections 1-4 and the server rule language itself.
   Change it only together with that spec, and keep it behaving like the hub
   firmware (tests must not change between the fake and a real hub).
+- **The fake's MQTT live feed** (`fake_mqtt.py`, a stdlib MQTT 3.1.1 broker,
+  no paho/mosquitto) follows server-protocol.md section 4a:
+  - Topics are app-neutral and carry no server name (one server per network):
+    `mt/system/time`, `mt/system/info`, `mt/device/<mac>`. The root and
+    suffixes live only in `TOPIC_ROOT` / `TIME_TOPIC` / `INFO_TOPIC` /
+    `DEVICE_TOPIC` in `fake_hub.py`; don't spell topics elsewhere.
+  - `mqtt payload <topic> <body>` takes the **whole** topic (`mt/...`), on
+    purpose for readable demo tests; `_relative_topic()` maps it back.
+  - Port from `ESP32_FAKE_HUB_MQTT_PORT` (default 1883, `0` = any free port,
+    `off` = no broker), advertised in mDNS TXT `mqtt=` and `/info.json` `mqtt`.
+    Apps pick the server by that TXT record, so a server without it (today's
+    board firmware) is skipped. A port already taken (e.g. `nix run .#broker`
+    mosquitto on 1883) must not crash the plugin: report it in `mqtt_state`.
+- **The fake never serves the host's time.** `mt/system/time` comes only from
+  the mock clock (`MockClock`, default `MOCK_CLOCK_DEFAULT_MS` =
+  2026-01-01T00:00:00Z) so screenshots are deterministic; a real board uses
+  SNTP. Time is **off by default**: nothing is published on `mt/system/time`
+  until a test sends `clock ...` (or `mqtt payload mt/system/time ...`), and
+  `clear` / `factory-reset` turn it off again and clear the retained message.
+  Never read `time.time()` for anything a client sees
+  (`test_fake_server_never_reads_the_host_wall_clock` guards this). `clock`
+  and `mqtt` are fake-only directives; a real board rejects them until its
+  firmware implements the spec.
 - **Two transports, one protocol.** A board is either on a CP2102N UART bridge
   (`uart-bridge`, `/dev/ttyUSB*`) or on its own USB-Serial-JTAG interface
   (`usb-serial-jtag`, `/dev/ttyACM*`): native means no baud rate, no DTR/RTS
@@ -61,7 +84,7 @@ anything; that section is the single source for them. In short:
 - **Keep the user informed of user-relevant changes.** A change is user-relevant
   when it changes what a person running the plugin by hand does or sees: how to
   install, start, stop or restart it (systemd unit, LaunchAgent, `nix run`),
-  ports (8093 here, fake server 8092, mDNS `tshub-fake`), environment variables, board discovery and serial-port
+  ports (8093 here, fake server 8092, fake MQTT broker 1883, mDNS `tshub-fake`), environment variables, board discovery and serial-port
   handling, the curl/HTTP commands in README.md, test step syntax (`ESP32-SERVER:
   …`), or required packages/groups (`dialout`). For every such
   change:
@@ -81,7 +104,12 @@ raises on DTR/RTS like pyserial; `UsjNodes` moves the fake `/dev/ttyACM*` index
 after every fake-esptool run). Test harnesses pin `lock_dir=""`/`role_cache=""`
 by default so the shared /tmp files are never touched; the ownership tests use
 a temp cache file with the real helpers. The fake-server tests bind 127.0.0.1
-on random ports and never touch real mDNS.
+on random ports and never touch real mDNS; they pass `mqtt_port=0`
+(`fake_mqtt_port=0` for the plugin) so they never take the real 1883, and
+`time_ticks=False` where a test drives the mock clock itself. MQTT tests use the
+minimal client in `tests/mqtt_client.py`. For a by-hand live check, read with a
+timeout and send PINGREQ: the broker drops an idle client after 1.5x its
+keep-alive, as MQTT requires (that is not a broker bug).
 
 ## Hosting and review workflow
 This repo isn't tied to one code host: it can live on GitHub, Gitea/Forgejo, GitLab, Bitbucket or a
