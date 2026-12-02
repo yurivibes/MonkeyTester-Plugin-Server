@@ -62,11 +62,11 @@ sections 1-4 and 4a (MQTT) and the server rule language from
   `0` = any free port, `off` = none) — the app's live feed. MQTT 3.1.1, no auth,
   at most 4 clients, QoS 0, everything retained; the fake hub is the only
   publisher (clients' publishes are dropped):
-  - `mt/tshub-fake/info` — the `/info.json` object (its `mqtt` field is the
+  - `mt/system/info` — the `/info.json` object (its `mqtt` field is the
     broker port), republished when it changes;
-  - `mt/tshub-fake/time` — `{"ts_ms":…,"time_synced":true}` from the **mock
+  - `mt/system/time` — `{"ts_ms":…,"time_synced":true}` from the **mock
     clock** (below), every second (TimeAppDemo's clock);
-  - `mt/tshub-fake/devices/<mac>` — the `/devices/<mac>` entry, on every report,
+  - `mt/device/<mac>` — the `/devices/<mac>` entry, on every report,
     when the sensor goes offline, and at broker start; an **empty** retained
     payload when it is forgotten, evicted or factory-reset.
 
@@ -159,16 +159,15 @@ request up to 120 s; a rule for `POST /report` replaces the real handler).
 ### MQTT directives (the app's live feed)
 
 Same lines on a hub board and on the fake server (firmware `docs/mt-control.md`,
-"MQTT"). `<topic>` is the **whole topic**: `mt/tshub-fake/info`,
-`mt/tshub-fake/time` or `mt/tshub-fake/devices/<mac>` on the fake. Write
-`mt/{device}/…` for a step that works on the fake and on a board alike.
+"MQTT"). `<topic>` is the **whole topic**: `mt/system/time`, `mt/system/info`
+or `mt/device/<mac>` — the same on the fake and on a board.
 
 | Line | Effect |
 |---|---|
 | `mqtt off` / `mqtt on` | Broker drops every client and refuses new ones (the app sees the server vanish; HTTP keeps working) / accepts again |
 | `mqtt publish off` / `on` | Broker stays up, nothing new is published, `time` ticks included (the app stays connected, its clock and readings freeze) / publish again and catch up |
 | `mqtt payload <topic> <body>` | Publish `<body>` (retained, placeholders as in HTTP bodies, ≤ 200 bytes, need not be JSON) now and every time the server would publish that topic; works for a MAC the server has never seen |
-| `mqtt payload mt/tshub-fake/time {"ts_ms":0,"time_synced":false}` | A `time` override is re-sent every second: freeze the client's clock at a fixed `ts_ms`, or imitate an unsynced server (`{ts_ms}` = the real time) |
+| `mqtt payload mt/system/time {"ts_ms":0,"time_synced":false}` | A `time` override is re-sent every second: freeze the client's clock at a fixed `ts_ms`, or imitate an unsynced server (`{ts_ms}` = the real time) |
 | `mqtt payload <topic> empty` | Zero-byte retained payload: the app sees the sensor removed (the registry is untouched) |
 | `mqtt payload <topic> normal` | Drop the override and republish the real payload |
 | `mqtt sequence <t1> …` / `normal` | Every published `devices/<mac>` message gets the next value as `temperature_c` (`ok` true), wrapping; registry and history stay real |
@@ -197,8 +196,8 @@ END
 
 ```
 ESP32-SERVER: expect
-  mqtt payload mt/tshub-fake/devices/7c:df:a1:a4:8f:44 {"mac":"7c:df:a1:a4:8f:44","online":true,"temperature_c":-3,"ok":true,"err":0}
-  mqtt payload mt/tshub-fake/time {"ts_ms":0,"time_synced":false}
+  mqtt payload mt/device/7c:df:a1:a4:8f:44 {"mac":"7c:df:a1:a4:8f:44","online":true,"temperature_c":-3,"ok":true,"err":0}
+  mqtt payload mt/system/time {"ts_ms":0,"time_synced":false}
 END
 ESP32-SERVER: expect
   mqtt sequence 17 18 19

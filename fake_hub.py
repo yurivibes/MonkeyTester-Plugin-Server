@@ -61,7 +61,11 @@ MOCK_CLOCK_DEFAULT_MS = 1_767_225_600_000   # 2026-01-01T00:00:00Z
 MOCK_CLOCK_MAX_MS = 253_402_300_799_000     # 9999-12-31T23:59:59Z
 
 FAKE_MQTT_DEFAULT_PORT = 1883      # the board's CONFIG_SERVER_MQTT_PORT default
-TOPIC_ROOT = "mt"                  # mt/<device>/…: app-neutral MonkeyTester root
+TOPIC_ROOT = "mt"                  # app-neutral MonkeyTester root (one server per network:
+                                   # no server name in the topics)
+TIME_TOPIC = "system/time"         # mt/system/time
+INFO_TOPIC = "system/info"         # mt/system/info
+DEVICE_TOPIC = "device/"           # mt/device/<mac>
 MAX_TOPIC_LEN = 63
 OFFLINE_CHECK_S = 1.0              # how often `online` flips are looked for
 
@@ -312,7 +316,7 @@ class FakeHub:
         self.mqtt_bind = mqtt_bind or bind
         self.mqtt_max_clients = mqtt_max_clients
         self.offline_check_s = offline_check_s
-        self.time_ticks = time_ticks     # publish mt/<device>/time every second
+        self.time_ticks = time_ticks     # publish mt/system/time every second
         self.broker: Broker | None = None
         self.mqtt_state = "off"          # off | listening | error: …
         self._mqtt_on = True             # `mqtt on|off`
@@ -510,7 +514,7 @@ class FakeHub:
                 self._publish_all()
                 return
             if had_sequence:
-                touched |= {t for t in self._mqtt_real if t.startswith("devices/")}
+                touched |= {t for t in self._mqtt_real if t.startswith(DEVICE_TOPIC)}
             for t in sorted(touched):
                 self._republish(t)
 
@@ -535,7 +539,7 @@ class FakeHub:
         self._sensors.pop(mac, None)
         self._history.pop(mac, None)
         self._published_online.pop(mac, None)
-        self._mqtt_publish_topic(f"devices/{mac}", b"")
+        self._mqtt_publish_topic(DEVICE_TOPIC + mac, b"")
 
     def rules(self) -> dict:
         with self._lock:
@@ -572,7 +576,7 @@ class FakeHub:
     # ── MQTT (section 4a) and the `mqtt` directives ────────────
 
     def topic(self, rel: str) -> str:
-        return f"{TOPIC_ROOT}/{FAKE_HUB_ID}/{rel}"
+        return f"{TOPIC_ROOT}/{rel}"
 
     def _set_mqtt_on(self, on: bool) -> None:
         self._mqtt_on = on
@@ -602,7 +606,7 @@ class FakeHub:
             if words[2:] == ["normal"]:
                 if self._mqtt_sequence is not None:
                     self._mqtt_sequence = None
-                    for t in sorted(t for t in self._mqtt_real if t.startswith("devices/")):
+                    for t in sorted(t for t in self._mqtt_real if t.startswith(DEVICE_TOPIC)):
                         self._republish(t)
                 return
             values = parse_values(words[2:])
@@ -632,30 +636,17 @@ class FakeHub:
                          "(on, off, publish, payload or sequence)")
 
     def _relative_topic(self, topic: str) -> str:
-        """A directive names the WHOLE topic (`mt/tshub-fake/time`, or
-        `mt/{device}/time` to work on any server) -> the part after
-        `mt/<device>/`."""
-        full = topic.replace("{device}", FAKE_HUB_ID)
-        if len(full) > MAX_TOPIC_LEN:
+        """A directive names the WHOLE topic (`mt/system/time`,
+        `mt/system/info`, `mt/device/<mac>`) -> the part after `mt/`."""
+        if len(topic) > MAX_TOPIC_LEN:
             raise ValueError(f"topic too long (max {MAX_TOPIC_LEN})")
-        prefix = self.topic("")
-        if not full.startswith(prefix):
-            raise ValueError(f"bad topic {topic!r}: write the whole topic, {prefix}info, "
-                             f"{prefix}time or {prefix}devices/<mac> "
-                             "(or mt/{device}/…)")
-        rel = full[len(prefix):]
-        self._check_topic(rel, full)
-        return rel
-
-    @staticmethod
-    def _check_topic(rel: str, full: str) -> None:
-        if rel in ("info", "time"):
-            return
-        parts = rel.split("/")
-        if len(parts) == 2 and parts[0] == "devices" and MAC_RE.match(parts[1]):
-            return
-        raise ValueError(f"bad topic {full!r} (…/info, …/time or …/devices/<mac>, mac "
-                         "lower case with colons)")
+        rel = topic[len(TOPIC_ROOT) + 1:] if topic.startswith(TOPIC_ROOT + "/") else None
+        if rel in (TIME_TOPIC, INFO_TOPIC):
+            return rel
+        if rel and rel.startswith(DEVICE_TOPIC) and MAC_RE.match(rel[len(DEVICE_TOPIC):]):
+            return rel
+        raise ValueError(f"bad topic {topic!r}: write the whole topic, mt/system/time, "
+                         "mt/system/info or mt/device/<mac> (mac lower case with colons)")
 
     def _mqtt_publish_topic(self, rel: str, real: bytes) -> None:
         """The server publishing `rel` with its real payload (lock held): the
@@ -674,7 +665,7 @@ class FakeHub:
             payload = self.fill(self._mqtt_payloads[rel]).encode()
         else:
             payload = self._mqtt_real.get(rel, b"")
-            if payload and rel.startswith("devices/") and self._mqtt_sequence is not None:
+            if payload and rel.startswith(DEVICE_TOPIC) and self._mqtt_sequence is not None:
                 try:
                     obj = json.loads(payload)
                 except ValueError:
@@ -718,19 +709,19 @@ class FakeHub:
               else int(self.now_wall() * 1000))
         payload = json.dumps({"ts_ms": ts, "time_synced": True},
                              separators=(",", ":")).encode()
-        self._mqtt_publish_topic("time", payload)
+        self._mqtt_publish_topic(TIME_TOPIC, payload)
 
     def _publish_info(self) -> None:
         payload = json.dumps(self.info_json(), separators=(",", ":")).encode()
         if payload != self._published_info or self.broker is None:
             self._published_info = payload
-            self._mqtt_publish_topic("info", payload)
+            self._mqtt_publish_topic(INFO_TOPIC, payload)
 
     def _publish_device(self, mac: str, now_mono: float) -> None:
         e = self._sensors[mac]
         entry = self._entry_json(e, now_mono)
         self._published_online[mac] = entry["online"]
-        self._mqtt_publish_topic(f"devices/{mac}",
+        self._mqtt_publish_topic(DEVICE_TOPIC + mac,
                                  json.dumps(entry, separators=(",", ":")).encode())
 
     def tick(self) -> None:
