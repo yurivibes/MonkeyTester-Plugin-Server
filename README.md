@@ -118,7 +118,7 @@ nix run                          # plugin on 127.0.0.1:8093 (fake server on 0.0.
 
 Check it with `curl localhost:8093/health`, `curl localhost:8093/devices` and
 `curl localhost:8092/info.json`; watch the MQTT feed with
-`mosquitto_sub -h localhost -p 1883 -t 'ts/#' -v`. The fake server's ports must
+`mosquitto_sub -h localhost -p 1883 -t 'mt/#' -v`. The fake server's ports must
 be reachable from the LAN (phones and real sensors connect to it): open TCP 8092,
 TCP 1883 and mDNS (UDP 5353) in the host firewall. If something else on the host
 already listens on 1883 (a mosquitto started with the sensor firmware's

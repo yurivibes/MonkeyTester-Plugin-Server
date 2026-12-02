@@ -23,7 +23,7 @@ from test_plugin import FakeAdvertiser  # noqa: E402
 
 A = "7c:df:a1:a4:8f:44"
 B = "7c:df:a1:a4:8f:45"
-ROOT = "ts/tshub-fake/"
+ROOT = "mt/tshub-fake/"
 
 
 class MqttTestCase(unittest.TestCase):
@@ -162,14 +162,14 @@ class TimeTests(MqttTestCase):
     def test_override_freezes_or_unsyncs_the_clock(self):
         c = self.client(ROOT + "time")
         c.messages()
-        self.hub.add_rule('mqtt payload ts/tshub-fake/time {"ts_ms":0,"time_synced":false}')
+        self.hub.add_rule('mqtt payload mt/tshub-fake/time {"ts_ms":0,"time_synced":false}')
         self.assertEqual(json.loads(c.message()[1]), {"ts_ms": 0, "time_synced": False})
         self.clock.advance(5)
         self.hub.publish_time()  # each tick sends the override again
         self.assertEqual(json.loads(c.message()[1]), {"ts_ms": 0, "time_synced": False})
-        self.hub.add_rule('mqtt payload ts/tshub-fake/time {"ts_ms":{ts_ms},"time_synced":true,"x":1}')
+        self.hub.add_rule('mqtt payload mt/tshub-fake/time {"ts_ms":{ts_ms},"time_synced":true,"x":1}')
         self.assertEqual(json.loads(c.message()[1])["ts_ms"], 1_793_919_605_000)
-        self.hub.add_rule("mqtt payload ts/tshub-fake/time normal")
+        self.hub.add_rule("mqtt payload mt/tshub-fake/time normal")
         self.assertEqual(json.loads(c.message()[1]), {"ts_ms": 1_793_919_605_000,
                                                       "time_synced": True})
 
@@ -329,38 +329,38 @@ class DirectiveTests(MqttTestCase):
         c = self.client(ROOT + "devices/+")
         c.messages()
         self.assertEqual(self.hub.add_rule(
-            f'mqtt payload ts/tshub-fake/devices/{A} {{"mac":"{A}","online":true,"temperature_c":5,"ok":true}}'), 1)
+            f'mqtt payload mt/tshub-fake/devices/{A} {{"mac":"{A}","online":true,"temperature_c":5,"ok":true}}'), 1)
         self.assertEqual(json.loads(c.message()[1])["temperature_c"], 5)
         self.http.post_report(mac=A, temp=21.0)  # server publishes: override goes out again
         self.assertEqual(json.loads(c.message()[1])["temperature_c"], 5)
-        self.assertEqual(self.hub.add_rule(f"mqtt payload ts/tshub-fake/devices/{A} normal"), 0)
+        self.assertEqual(self.hub.add_rule(f"mqtt payload mt/tshub-fake/devices/{A} normal"), 0)
         self.assertEqual(json.loads(c.message()[1])["temperature_c"], 21.0)
 
     def test_payload_for_unknown_sensor_and_empty(self):
         c = self.client(ROOT + "devices/+")
-        self.hub.add_rule(f"mqtt payload ts/tshub-fake/devices/{B} not json at all")
+        self.hub.add_rule(f"mqtt payload mt/tshub-fake/devices/{B} not json at all")
         self.assertEqual(c.message()[:2], (ROOT + "devices/" + B, b"not json at all"))
-        self.hub.add_rule(f"mqtt payload ts/tshub-fake/devices/{B} normal")
+        self.hub.add_rule(f"mqtt payload mt/tshub-fake/devices/{B} normal")
         self.assertEqual(c.message()[:2], (ROOT + "devices/" + B, b""))  # nothing real: cleared
         self.http.post_report(mac=A)
         c.messages()
-        self.hub.add_rule(f"mqtt payload ts/tshub-fake/devices/{A} empty")
+        self.hub.add_rule(f"mqtt payload mt/tshub-fake/devices/{A} empty")
         self.assertEqual(c.message()[:2], (ROOT + "devices/" + A, b""))
         self.assertIn(A, [d["mac"] for d in self.http.get("/devices")[1]])  # registry untouched
 
     def test_device_placeholder_in_the_topic(self):
         c = self.client(ROOT + "time")
         c.messages()
-        self.hub.add_rule('mqtt payload ts/{device}/time {"ts_ms":5,"time_synced":true}')
+        self.hub.add_rule('mqtt payload mt/{device}/time {"ts_ms":5,"time_synced":true}')
         self.assertEqual(c.message()[:2], (ROOT + "time", b'{"ts_ms":5,"time_synced":true}'))
-        self.assertIn("mqtt payload ts/tshub-fake/time", self.hub.rules())
-        self.hub.add_rule("mqtt payload ts/tshub-fake/time normal")  # same topic either way
+        self.assertIn("mqtt payload mt/tshub-fake/time", self.hub.rules())
+        self.hub.add_rule("mqtt payload mt/tshub-fake/time normal")  # same topic either way
         self.assertEqual(self.hub.status()["rules"], 0)
 
     def test_payload_placeholders_and_info(self):
         c = self.client(ROOT + "info")
         c.messages()
-        self.hub.add_rule('mqtt payload ts/tshub-fake/info {"device":"{device}","mac":"{mac}","fw":"9.9.9"}')
+        self.hub.add_rule('mqtt payload mt/tshub-fake/info {"device":"{device}","mac":"{mac}","fw":"9.9.9"}')
         self.assertEqual(json.loads(c.message()[1]),
                          {"device": "tshub-fake", "mac": FAKE_HUB_MAC, "fw": "9.9.9"})
 
@@ -381,12 +381,12 @@ class DirectiveTests(MqttTestCase):
 
     def test_clear_restores_everything(self):
         self.http.post_report(mac=A, temp=20.0)
-        self.hub.add_rule(f"mqtt payload ts/tshub-fake/devices/{A} 1")
+        self.hub.add_rule(f"mqtt payload mt/tshub-fake/devices/{A} 1")
         self.hub.add_rule("mqtt sequence 5")
         self.hub.add_rule("mqtt publish off")
         self.hub.add_rule("mqtt off")
         self.assertEqual(self.hub.status()["rules"], 2)
-        self.assertEqual(set(self.hub.rules()), {f"mqtt payload ts/tshub-fake/devices/{A}", "mqtt sequence",
+        self.assertEqual(set(self.hub.rules()), {f"mqtt payload mt/tshub-fake/devices/{A}", "mqtt sequence",
                                                  "mqtt", "mqtt publish"})
         self.hub.clear()
         st = self.hub.status()
@@ -397,7 +397,7 @@ class DirectiveTests(MqttTestCase):
     def test_overrides_share_the_rule_limit(self):
         for i in range(15):
             self.hub.add_rule(f"GET /x{i} -> 500")
-        self.hub.add_rule("mqtt payload ts/tshub-fake/info x")
+        self.hub.add_rule("mqtt payload mt/tshub-fake/info x")
         with self.assertRaisesRegex(ValueError, "too many rules"):
             self.hub.add_rule("mqtt sequence 1")
         with self.assertRaisesRegex(ValueError, "too many rules"):
@@ -406,15 +406,15 @@ class DirectiveTests(MqttTestCase):
     def test_bad_directives(self):
         for line, msg in (("mqtt", "expected"), ("mqtt maybe", "unknown mqtt directive"),
                           ("mqtt publish", "publish on|off"),
-                          ("mqtt payload ts/tshub-fake/info", "expected mqtt payload"),
+                          ("mqtt payload mt/tshub-fake/info", "expected mqtt payload"),
                           ("mqtt payload status x", "bad topic"),
                           ("mqtt payload time x", "write the whole topic"),
                           (f"mqtt payload devices/{A} x", "write the whole topic"),
-                          ("mqtt payload ts/tsserver-1a2b3c/time x", "write the whole topic"),
-                          ("mqtt payload ts/tshub-fake/status x", "bad topic"),
-                          ("mqtt payload ts/tshub-fake/time/x x", "bad topic"),
-                          (f"mqtt payload ts/tshub-fake/devices/{A.upper()} x", "bad topic"),
-                          ("mqtt payload ts/tshub-fake/info " + "x" * 201, "too long"),
+                          ("mqtt payload mt/tsserver-1a2b3c/time x", "write the whole topic"),
+                          ("mqtt payload mt/tshub-fake/status x", "bad topic"),
+                          ("mqtt payload mt/tshub-fake/time/x x", "bad topic"),
+                          (f"mqtt payload mt/tshub-fake/devices/{A.upper()} x", "bad topic"),
+                          ("mqtt payload mt/tshub-fake/info " + "x" * 201, "too long"),
                           ("mqtt sequence", "bad sequence"),
                           ("mqtt sequence 200", "bad sequence value")):
             with self.assertRaisesRegex(ValueError, msg, msg=line):
@@ -475,13 +475,13 @@ class LifecycleTests(unittest.TestCase):
 class TopicMatchTests(unittest.TestCase):
     def test_wildcards(self):
         m = fake_mqtt.topic_matches
-        self.assertTrue(m("ts/+/devices/+", "ts/x/devices/aa"))
-        self.assertFalse(m("ts/+/devices/+", "ts/x/devices"))
-        self.assertTrue(m("ts/#", "ts/x/info"))
+        self.assertTrue(m("mt/+/devices/+", "mt/x/devices/aa"))
+        self.assertFalse(m("mt/+/devices/+", "mt/x/devices"))
+        self.assertTrue(m("mt/#", "mt/x/info"))
         self.assertTrue(m("#", "ts"))
-        self.assertFalse(m("ts/x/info", "ts/x/info/y"))
-        self.assertFalse(fake_mqtt.valid_filter("ts/#/x"))
-        self.assertFalse(fake_mqtt.valid_filter("ts/a+"))
+        self.assertFalse(m("mt/x/info", "mt/x/info/y"))
+        self.assertFalse(fake_mqtt.valid_filter("mt/#/x"))
+        self.assertFalse(fake_mqtt.valid_filter("mt/a+"))
 
 
 if __name__ == "__main__":

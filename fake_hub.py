@@ -61,7 +61,7 @@ MOCK_CLOCK_DEFAULT_MS = 1_767_225_600_000   # 2026-01-01T00:00:00Z
 MOCK_CLOCK_MAX_MS = 253_402_300_799_000     # 9999-12-31T23:59:59Z
 
 FAKE_MQTT_DEFAULT_PORT = 1883      # the board's CONFIG_SERVER_MQTT_PORT default
-TOPIC_ROOT = "ts"                  # ts/<device>/info, ts/<device>/devices/<mac>
+TOPIC_ROOT = "mt"                  # mt/<device>/…: app-neutral MonkeyTester root
 MAX_TOPIC_LEN = 63
 OFFLINE_CHECK_S = 1.0              # how often `online` flips are looked for
 
@@ -312,7 +312,7 @@ class FakeHub:
         self.mqtt_bind = mqtt_bind or bind
         self.mqtt_max_clients = mqtt_max_clients
         self.offline_check_s = offline_check_s
-        self.time_ticks = time_ticks     # publish ts/<device>/time every second
+        self.time_ticks = time_ticks     # publish mt/<device>/time every second
         self.broker: Broker | None = None
         self.mqtt_state = "off"          # off | listening | error: …
         self._mqtt_on = True             # `mqtt on|off`
@@ -632,9 +632,9 @@ class FakeHub:
                          "(on, off, publish, payload or sequence)")
 
     def _relative_topic(self, topic: str) -> str:
-        """A directive names the WHOLE topic (`ts/tshub-fake/time`, or
-        `ts/{device}/time` to work on any server) -> the part after
-        `ts/<device>/`."""
+        """A directive names the WHOLE topic (`mt/tshub-fake/time`, or
+        `mt/{device}/time` to work on any server) -> the part after
+        `mt/<device>/`."""
         full = topic.replace("{device}", FAKE_HUB_ID)
         if len(full) > MAX_TOPIC_LEN:
             raise ValueError(f"topic too long (max {MAX_TOPIC_LEN})")
@@ -642,7 +642,7 @@ class FakeHub:
         if not full.startswith(prefix):
             raise ValueError(f"bad topic {topic!r}: write the whole topic, {prefix}info, "
                              f"{prefix}time or {prefix}devices/<mac> "
-                             "(or ts/{device}/…)")
+                             "(or mt/{device}/…)")
         rel = full[len(prefix):]
         self._check_topic(rel, full)
         return rel
