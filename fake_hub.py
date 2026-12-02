@@ -175,6 +175,13 @@ def parse_clock_value(text: str) -> int:
     return ms
 
 
+def format_time(ms: int) -> str:
+    """The `mt/system/time` display string: `10:22PM` (12 h, no leading zero,
+    no space, UTC — the mock clock has no time zone)."""
+    dt = datetime.fromtimestamp(ms / 1000, tz=timezone.utc)
+    return f"{dt.hour % 12 or 12}:{dt.minute:02d}{'AM' if dt.hour < 12 else 'PM'}"
+
+
 def format_clock(ms: int) -> str:
     dt = datetime.fromtimestamp(ms / 1000, tz=timezone.utc)
     return dt.strftime("%Y-%m-%dT%H:%M:%S") + (f".{ms % 1000:03d}" if ms % 1000 else "") + "Z"
@@ -727,8 +734,8 @@ class FakeHub:
         # topic carries whole seconds since the clock was set
         ts = (self.clock.second_ms() if self.now_wall == self.clock.now_s
               else int(self.now_wall() * 1000))
-        payload = json.dumps({"ts_ms": ts, "time_synced": True},
-                             separators=(",", ":")).encode()
+        # shown by the app exactly as sent: {"time":"10:22PM"}
+        payload = json.dumps({"time": format_time(ts)}, separators=(",", ":")).encode()
         self._mqtt_publish_topic(TIME_TOPIC, payload)
 
     def _publish_info(self) -> None:

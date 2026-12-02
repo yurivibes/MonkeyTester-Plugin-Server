@@ -66,7 +66,8 @@ sections 1-4 and 4a (MQTT) and the server rule language from
     broker port), republished when it changes;
   - `mt/system/time` — **off by default** (nothing published, no retained
     message). Once a test sets the clock (`clock …`, below):
-    `{"ts_ms":…,"time_synced":true}` from the **mock clock** every second
+    `{"time":"10:22PM"}` (12 h, no leading zero, UTC) from the **mock clock**
+    every second; the app shows the string exactly as sent
     (TimeAppDemo's clock). A `mqtt payload mt/system/time …` override is sent
     every second even while time is off;
   - `mt/device/<mac>` — the `/devices/<mac>` entry, on every report,
@@ -170,7 +171,7 @@ or `mt/device/<mac>` — the same on the fake and on a board.
 | `mqtt off` / `mqtt on` | Broker drops every client and refuses new ones (the app sees the server vanish; HTTP keeps working) / accepts again |
 | `mqtt publish off` / `on` | Broker stays up, nothing new is published, `time` ticks included (the app stays connected, its clock and readings freeze) / publish again and catch up |
 | `mqtt payload <topic> <body>` | Publish `<body>` (retained, placeholders as in HTTP bodies, ≤ 200 bytes, need not be JSON) now and every time the server would publish that topic; works for a MAC the server has never seen |
-| `mqtt payload mt/system/time {"ts_ms":0,"time_synced":false}` | A `time` override is re-sent every second: freeze the client's clock at a fixed `ts_ms`, or imitate an unsynced server (`{ts_ms}` = the real time) |
+| `mqtt payload mt/system/time {"time":"10:22PM"}` | A `time` override is re-sent every second, even while time is off: the app shows `10:22PM` |
 | `mqtt payload <topic> empty` | Zero-byte retained payload: the app sees the sensor removed (the registry is untouched) |
 | `mqtt payload <topic> normal` | Drop the override and republish the real payload |
 | `mqtt sequence <t1> …` / `normal` | Every published `devices/<mac>` message gets the next value as `temperature_c` (`ok` true), wrapping; registry and history stay real |
@@ -203,7 +204,7 @@ END
 ```
 ESP32-SERVER: expect
   mqtt payload mt/device/7c:df:a1:a4:8f:44 {"mac":"7c:df:a1:a4:8f:44","online":true,"temperature_c":-3,"ok":true,"err":0}
-  mqtt payload mt/system/time {"ts_ms":0,"time_synced":false}
+  mqtt payload mt/system/time {"time":"10:22PM"}
 END
 ESP32-SERVER: expect
   mqtt sequence 17 18 19
