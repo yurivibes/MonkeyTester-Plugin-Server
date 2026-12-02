@@ -300,6 +300,7 @@ class FakeHub:
         self.now_mono = time.monotonic   # online / age_s (relative, never shown as a time)
         self.clock = MockClock(lambda: self.now_mono())
         self._clock_reset = threading.Event()  # wakes the time ticker when the clock is set
+        self._time_on = False            # mt/system/time is OFF until a test sets the clock
         self.now_wall = self.clock.now_s  # epoch s: *_ms fields, history minutes, {ts_ms}
         self._lock = threading.RLock()
         self._sensors: dict = {}         # mac -> registry entry
@@ -463,7 +464,8 @@ class FakeHub:
                     "mqtt_clients": b.client_count() if b is not None else 0,
                     "mqtt_state": self.mqtt_state,
                     "clock": format_clock(int(self.now_wall() * 1000)),
-                    "clock_mode": self.clock.mode}
+                    "clock_mode": self.clock.mode,
+                    "time": "on" if self._time_on else "off"}
 
     def _rule_count(self) -> int:
         return (len(self._rules) + len(self._mqtt_payloads)
@@ -506,10 +508,11 @@ class FakeHub:
             self._mqtt_sequence = None
             self._mqtt_publish = True
             self._set_mqtt_on(True)
-            if not self.clock.is_default():
+            if self._time_on or not self.clock.is_default():
                 self.clock.set(MOCK_CLOCK_DEFAULT_MS, "frozen")
+                self._time_on = False
                 self._clock_reset.set()
-                self._publish_time()
+                self._publish_time()  # clears the retained time topic
             if was_paused:
                 self._publish_all()
                 return
@@ -553,23 +556,32 @@ class FakeHub:
                 out["mqtt"] = "off"
             if not self._mqtt_publish:
                 out["mqtt publish"] = "off"
-            if not self.clock.is_default():
+            if self._time_on:
                 out["clock"] = self.clock.describe()
+            elif not self.clock.is_default():
+                out["clock"] = self.clock.describe() + " (off: not published)"
             return out
 
     def _clock_directive(self, args: list) -> None:
-        """`clock <time> [frozen|tick]`, `clock frozen|tick`, `clock normal`
-        (lock held). Fake-server only: a board keeps its SNTP clock."""
-        if args == ["normal"]:
-            start, mode = MOCK_CLOCK_DEFAULT_MS, "frozen"
-        elif len(args) == 1 and args[0] in ("frozen", "tick"):
+        """`clock <time> [frozen|tick]`, `clock frozen|tick`, `clock off`,
+        `clock normal` (lock held). Fake-server only: a board keeps its SNTP
+        clock. Every form but `off`/`normal` turns mt/system/time on."""
+        if args in (["off"], ["normal"]):
+            if args == ["normal"]:
+                self.clock.set(MOCK_CLOCK_DEFAULT_MS, "frozen")
+            self._time_on = False
+            self._clock_reset.set()
+            self._publish_time()  # clears the retained time topic
+            return
+        if len(args) == 1 and args[0] in ("frozen", "tick"):
             start, mode = self.clock.now_ms(), args[0]  # keep the current time
         elif len(args) in (1, 2) and (len(args) == 1 or args[1] in ("frozen", "tick")):
             start, mode = parse_clock_value(args[0]), args[1] if len(args) == 2 else "frozen"
         else:
             raise ValueError("expected clock <YYYY-MM-DDTHH:MM:SSZ|epoch-ms> [frozen|tick], "
-                             "clock frozen|tick or clock normal")
+                             "clock frozen|tick, clock off or clock normal")
         self.clock.set(start, mode)
+        self._time_on = True
         self._clock_reset.set()
         self._publish_time()
 
@@ -701,6 +713,14 @@ class FakeHub:
             self._publish_time()
 
     def _publish_time(self) -> None:
+        # OFF by default: nothing on mt/system/time until a test sets the clock
+        # (a `mqtt payload mt/system/time …` override still goes out every tick)
+        if not self._time_on:
+            if TIME_TOPIC in self._mqtt_real:
+                self._mqtt_publish_topic(TIME_TOPIC, b"")  # clear the retained one
+            elif TIME_TOPIC in self._mqtt_payloads:
+                self._republish(TIME_TOPIC)
+            return
         # the mock clock, never the host's: time_synced is always true, like
         # /info.json; `mqtt payload time …` imitates an unsynced server.
         # now_wall is replaceable (tests); with the mock clock in place the

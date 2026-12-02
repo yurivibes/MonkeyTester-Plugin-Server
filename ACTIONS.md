@@ -64,8 +64,11 @@ sections 1-4 and 4a (MQTT) and the server rule language from
   publisher (clients' publishes are dropped):
   - `mt/system/info` — the `/info.json` object (its `mqtt` field is the
     broker port), republished when it changes;
-  - `mt/system/time` — `{"ts_ms":…,"time_synced":true}` from the **mock
-    clock** (below), every second (TimeAppDemo's clock);
+  - `mt/system/time` — **off by default** (nothing published, no retained
+    message). Once a test sets the clock (`clock …`, below):
+    `{"ts_ms":…,"time_synced":true}` from the **mock clock** every second
+    (TimeAppDemo's clock). A `mqtt payload mt/system/time …` override is sent
+    every second even while time is off;
   - `mt/device/<mac>` — the `/devices/<mac>` entry, on every report,
     when the sensor goes offline, and at broker start; an **empty** retained
     payload when it is forgotten, evicted or factory-reset.
@@ -182,10 +185,13 @@ broker and publishing back on and republishes the real payloads.
 | `clock 2026-06-01T12:00:00Z` | Set the clock (UTC, optional `.mmm`; or epoch ms), **frozen** there |
 | `clock 2026-06-01T12:00:00Z tick` | Set it and let it run: +1 s per real second (`time` carries whole seconds) |
 | `clock frozen` / `clock tick` | Stop / start it at the current mock time |
-| `clock normal` | Back to the default: 2026-01-01T00:00:00Z, frozen |
+| `clock off` | Stop publishing `mt/system/time` (the retained message is cleared); the clock keeps its value and still drives the other timestamps |
+| `clock normal` | Back to the default: off, clock at 2026-01-01T00:00:00Z frozen |
 
-The new time is published on `time` at once; `clear` (and `factory-reset`)
-restore the default. `/devices` shows it as `details.clock` / `clock_mode`.
+**`mt/system/time` is off by default.** Every `clock` line except `off` and
+`normal` turns it on, and the new time goes out at once. `clear` (and
+`factory-reset`) turn it off and restore the default clock. `/devices` shows
+`details.time` (`on`/`off`), `details.clock` and `clock_mode`.
 
 ```
 ESP32-SERVER: expect
