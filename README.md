@@ -132,7 +132,7 @@ settings:
 | `ESP32_FAKE_HUB` | `auto` | `auto`: run while no `role: hub` board is attached; `on`: always (and `device=hub` is always the fake); `off`: never |
 | `ESP32_FAKE_HUB_PORT` | `8092` | HTTP port |
 | `ESP32_FAKE_HUB_BIND` | `0.0.0.0` | listen address (LAN on purpose: the sensor board connects over Wi-Fi) |
-| `ESP32_FAKE_HUB_ADDR` | default-route IPv4 | the address advertised over mDNS and reported as the server's `ip` |
+| `ESP32_FAKE_HUB_ADDR` | `192.168.125.20` | the address advertised over mDNS and reported as the server's `ip`. Hard-coded (no DHCP auto-detect): update `FAKE_HUB_DEFAULT_ADDR` in `fake_hub.py` or set this variable to your host's IP |
 | `ESP32_FAKE_HUB_MQTT_PORT` | `1883` | MQTT broker port (listens on `ESP32_FAKE_HUB_BIND`); `0` = any free port, `off` = no broker |
 
 Every environment variable is listed at the top of `esp32_plugin.py`, including

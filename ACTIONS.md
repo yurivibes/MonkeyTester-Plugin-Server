@@ -79,7 +79,8 @@ sections 1-4 and 4a (MQTT) and the server rule language from
   many clients (the app) are connected.
 - **mDNS:** `_tsserver._tcp`, instance and hostname `tshub-fake`, TXT `proto=1`,
   `mac=02:00:00:fa:4e:01`, `fw=<plugin version>`, `mqtt=<broker port>`, on one IPv4 address: the
-  default-route interface's, or `ESP32_FAKE_HUB_ADDR`. Needs python `zeroconf`
+  hard-coded `192.168.125.20` (`FAKE_HUB_DEFAULT_ADDR` in `fake_hub.py`, update it
+  for your network), or `ESP32_FAKE_HUB_ADDR`. Needs python `zeroconf`
   (in the flake; `pip install zeroconf` otherwise). If advertising fails, HTTP
   keeps working and `details.mdns` in `/devices` says why.
 - **Mock clock — the fake never serves the host's real time.** Every wall-clock
