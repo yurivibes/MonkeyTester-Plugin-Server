@@ -28,12 +28,20 @@ const char *server_device_name(void);
 const char *server_mac_str(void);
 const char *server_fw_version(void);
 
-/* SNTP (CONFIG_SERVER_SNTP_SERVER). */
+/* SNTP (CONFIG_SERVER_SNTP_SERVER); also sets the time zone for local
+ * time (CONFIG_SERVER_TZ, used by mt/system/time). */
 void      server_time_start(void);
 bool      server_time_synced(void);
 server_now_t server_now(void);
 
 int server_sensor_count(void);
+
+/* Is mac (normalised) in the registry? */
+bool server_sensor_known(const char *mac);
+
+/* Up to max registry macs (and, if online is not NULL, whether each is
+ * online now) in slot order; returns how many. */
+int server_sensor_list(char (*macs)[SERVER_MAC_STR_LEN + 1], bool *online, int max);
 
 /* POST /report with this body (NUL-terminated). temp_override (MT
  * `sequence`): store this reading instead of the body's. Writes the JSON

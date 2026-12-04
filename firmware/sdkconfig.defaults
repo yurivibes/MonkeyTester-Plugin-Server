@@ -10,8 +10,9 @@ CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=y
 # CONFIG_BT_ENABLED is not set
 
 # Up to 16 sensors + the app hit the HTTP server; httpd needs
-# max_open_sockets (7) + 3 internal sockets.
-CONFIG_LWIP_MAX_SOCKETS=16
+# max_open_sockets (7) + 3 internal sockets. The MQTT broker: listen + 2
+# loopback wake sockets + up to 8 clients + 2 pending connections.
+CONFIG_LWIP_MAX_SOCKETS=24
 
 # mDNS: answer on the station interface only.
 CONFIG_MDNS_PREDEF_NETIF_STA=y

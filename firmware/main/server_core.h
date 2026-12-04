@@ -199,9 +199,19 @@ typedef struct {
     const char *ip;
     bool        time_synced;
     int         sensors;
+    int         mqtt_port;   /* broker port, 0 = broker not running */
 } server_info_t;
 
 size_t server_json_info(const server_info_t *info, char *buf, size_t cap);
+
+/* The mt/system/time display string (server-protocol.md 4a): 12-hour, no
+ * leading zero, no space — "9:07AM", "10:22PM", "12:05AM". hour 0-23,
+ * minute 0-59. Returns the length (0 if cap is too small). */
+size_t server_format_clock12(int hour, int minute, char *buf, size_t cap);
+
+/* The mt/system/time payload: {"time":"10:22PM"}. */
+#define SERVER_JSON_TIME_MAX 32
+size_t server_json_time(int hour, int minute, char *buf, size_t cap);
 
 /* {"error":"<msg>"} */
 size_t server_json_error(const char *msg, char *buf, size_t cap);

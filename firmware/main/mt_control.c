@@ -1,9 +1,10 @@
 /*
  * mt_control.c — serial test-control protocol (MT control, proto 4), server
  * flavour. Adapted from the Esp32-Sensor firmware; see
- * docs/mt-control.md for the protocol, mt_rules.c for the rule language
- * http_server.c for how rules are applied to requests, and mt_config.c /
- * netcfg.c for the network settings (`config get`, read-only).
+ * docs/mt-control.md for the protocol, mt_rules.c for the rule language,
+ * http_server.c for how rules are applied to requests, mt_config.c /
+ * netcfg.c for the network settings (`config get`, read-only) and
+ * mqtt_feed.c for how the `mqtt` directives shape the live feed.
  *
  * Compiled into every build, but the body only exists with
  * CONFIG_MT_CONTROL=y (on in the flake's `…-test` packages).
@@ -40,6 +41,8 @@
 
 #include "mt_config.h"
 #include "netcfg.h"
+#include "mqtt_broker.h"
+#include "mqtt_feed.h"
 #include "server.h"
 #include "server_core.h"
 #include "wifi.h"
@@ -60,6 +63,8 @@ static const char *TAG = "mt";
 
 static mt_rules_t   s_rules;
 static bool         s_wifi_off;
+static bool         s_mqtt_off;          /* `mqtt off` */
+static bool         s_mqtt_publish_off;  /* `mqtt publish off` */
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
 
 bool mt_http_rule(mt_method_t method, const char *uri, mt_rule_t *out)
@@ -81,7 +86,61 @@ bool mt_wifi_off(void)
 static int mt_rule_count(void)
 {
     taskENTER_CRITICAL(&s_mux);
-    int n = s_rules.n;
+    int n = mt_rules_count(&s_rules);
+    taskEXIT_CRITICAL(&s_mux);
+    return n;
+}
+
+static bool mt_mqtt_off(void)
+{
+    taskENTER_CRITICAL(&s_mux);
+    bool v = s_mqtt_off;
+    taskEXIT_CRITICAL(&s_mux);
+    return v;
+}
+
+bool mt_mqtt_publish_on(void)
+{
+    taskENTER_CRITICAL(&s_mux);
+    bool v = !s_mqtt_publish_off;
+    taskEXIT_CRITICAL(&s_mux);
+    return v;
+}
+
+bool mt_mqtt_override(const char *topic, char *body)
+{
+    taskENTER_CRITICAL(&s_mux);
+    const mt_mqtt_payload_t *p = mt_mqtt_payload_find(&s_rules, topic);
+    if (p != NULL) {
+        strcpy(body, p->body);
+    }
+    taskEXIT_CRITICAL(&s_mux);
+    return p != NULL;
+}
+
+bool mt_mqtt_has_override(const char *topic)
+{
+    taskENTER_CRITICAL(&s_mux);
+    bool has = mt_mqtt_payload_find(&s_rules, topic) != NULL;
+    taskEXIT_CRITICAL(&s_mux);
+    return has;
+}
+
+bool mt_mqtt_sequence_take(float *v)
+{
+    taskENTER_CRITICAL(&s_mux);
+    bool has = mt_mqtt_sequence_next(&s_rules, v);
+    taskEXIT_CRITICAL(&s_mux);
+    return has;
+}
+
+int mt_mqtt_override_topics(char (*topics)[MT_TOPIC_MAX], int max)
+{
+    taskENTER_CRITICAL(&s_mux);
+    int n = 0;
+    for (int i = 0; i < s_rules.mp_n && n < max; i++) {
+        strcpy(topics[n++], s_rules.mp[i].topic);
+    }
     taskEXIT_CRITICAL(&s_mux);
     return n;
 }
@@ -131,12 +190,16 @@ static void mt_status_json(char *out, size_t max)
     snprintf(out, max,
              "{\"proto\":%d,\"role\":\"server\",\"device\":\"%s\",\"mac\":\"%s\","
              "\"ip\":\"%s\",\"ssid\":\"%s\",\"rules\":%d,\"sensors\":%d,"
-             "\"time_synced\":%s,\"wifi\":\"%s\",\"ip_mode\":\"%s\"}",
+             "\"time_synced\":%s,\"wifi\":\"%s\",\"ip_mode\":\"%s\",\"mqtt\":\"%s\","
+             "\"mqtt_publish\":\"%s\",\"mqtt_port\":%u,\"mqtt_clients\":%d}",
              MT_PROTO, server_device_name(), server_mac_str(), ip, ssid,
              mt_rule_count(), server_sensor_count(),
              server_time_synced() ? "true" : "false",
              mt_wifi_off() ? "off" : "on",
-             wifi_static_ip() ? "static" : "dhcp");
+             wifi_static_ip() ? "static" : "dhcp",
+             mt_mqtt_off() ? "off" : "on",
+             mt_mqtt_publish_on() ? "on" : "off",
+             (unsigned)mqtt_broker_port(), mqtt_broker_client_count());
 }
 
 /* ─────────────────────────── directives ─────────────────────────── */
@@ -149,11 +212,67 @@ static void mt_set_wifi(bool on)
     taskEXIT_CRITICAL(&s_mux);
 
     if (!on && !was_off) {
-        /* The flag is set first so the Wi-Fi watchdog does not reconnect. */
+        /* The flag is set first so the Wi-Fi watchdog does not reconnect.
+         * MQTT goes down with the network (the directives keep their
+         * state): the clients' connections are closed. */
         esp_wifi_disconnect();
+        mqtt_broker_drop_clients();
     } else if (on && was_off) {
         esp_wifi_connect();
     }
+}
+
+/* `mqtt …` (docs/mt-control.md, "MQTT"). Returns false with *err set. */
+static bool mt_apply_mqtt(const mt_mqtt_line_t *m, const char **err)
+{
+    bool ok = true, changed = false;
+    switch (m->op) {
+    case MT_MQTT_ON:
+        taskENTER_CRITICAL(&s_mux);
+        s_mqtt_off = !m->on;
+        taskEXIT_CRITICAL(&s_mux);
+        mqtt_broker_set_accepting(m->on);
+        break;
+    case MT_MQTT_PUBLISH:
+        taskENTER_CRITICAL(&s_mux);
+        changed = s_mqtt_publish_off == m->on;
+        s_mqtt_publish_off = !m->on;
+        taskEXIT_CRITICAL(&s_mux);
+        if (m->on && changed) {
+            mqtt_feed_publish_all(); /* every topic, now */
+        }
+        break;
+    case MT_MQTT_PAYLOAD:
+        taskENTER_CRITICAL(&s_mux);
+        ok = mt_mqtt_payload_set(&s_rules, m->topic, m->body, err);
+        taskEXIT_CRITICAL(&s_mux);
+        if (ok) {
+            mqtt_feed_republish(m->topic); /* at once (unless publish is off) */
+        }
+        break;
+    case MT_MQTT_PAYLOAD_NORMAL:
+        taskENTER_CRITICAL(&s_mux);
+        changed = mt_mqtt_payload_remove(&s_rules, m->topic);
+        taskEXIT_CRITICAL(&s_mux);
+        if (changed) {
+            mqtt_feed_republish(m->topic); /* the real payload again */
+        }
+        break;
+    case MT_MQTT_SEQUENCE:
+        taskENTER_CRITICAL(&s_mux);
+        ok = mt_mqtt_sequence_set(&s_rules, m->seq, m->seq_n, err);
+        taskEXIT_CRITICAL(&s_mux);
+        break;
+    case MT_MQTT_SEQUENCE_NORMAL:
+        taskENTER_CRITICAL(&s_mux);
+        changed = mt_mqtt_sequence_clear(&s_rules);
+        taskEXIT_CRITICAL(&s_mux);
+        if (changed) {
+            mqtt_feed_republish_devices();
+        }
+        break;
+    }
+    return ok;
 }
 
 /* ─────────────────────────── commands ─────────────────────────── */
@@ -169,6 +288,13 @@ static void mt_cmd_rule(const char *id, const char *line)
     switch (pl.kind) {
     case MT_LINE_WIFI:
         mt_set_wifi(pl.on);
+        break;
+    case MT_LINE_MQTT:
+        if (!mt_apply_mqtt(&pl.mqtt, &err)) {
+            mt_reply_err(id, err);
+            return;
+        }
+        ESP_LOGI(TAG, "rule: %s", line);
         break;
     case MT_LINE_RULE: {
         bool ok = true;
@@ -192,10 +318,32 @@ static void mt_cmd_rule(const char *id, const char *line)
 
 static void mt_cmd_clear(void)
 {
+    /* MQTT: the topics an override touched get their real payload again
+     * (all device topics after a sequence, everything after a pause). */
+    static char touched[MT_RULES_MAX][MT_TOPIC_MAX];
+    int n_touched = mt_mqtt_override_topics(touched, MT_RULES_MAX);
     taskENTER_CRITICAL(&s_mux);
+    bool had_seq = s_rules.mseq_on;
+    bool was_paused = s_mqtt_publish_off;
+    bool was_off = s_mqtt_off;
     mt_rules_clear(&s_rules);
+    s_mqtt_publish_off = false;
+    s_mqtt_off = false;
     taskEXIT_CRITICAL(&s_mux);
     mt_set_wifi(true);
+    if (was_off) {
+        mqtt_broker_set_accepting(true);
+    }
+    if (was_paused) {
+        mqtt_feed_publish_all();
+    } else {
+        for (int i = 0; i < n_touched; i++) {
+            mqtt_feed_republish(touched[i]);
+        }
+        if (had_seq) {
+            mqtt_feed_republish_devices();
+        }
+    }
     ESP_LOGI(TAG, "rules cleared");
 }
 
