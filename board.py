@@ -32,6 +32,13 @@ from plugin_server import ActionError, ActionFailed, JobContext
 MT_PREFIX = "@mt "
 LINE_HISTORY = 2000
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
+_ROM_CHIP = re.compile(r"^ESP-ROM:(esp32[a-z0-9]*)-")
+
+
+def chip_model(chip: str) -> str:
+    """`esp32c3` / `ESP32C3` / `ESP32-C3` -> `ESP32-C3`."""
+    c = chip.upper().replace("-", "")
+    return re.sub(r"^ESP32([A-Z])", r"ESP32-\1", c)
 
 PORT_UART_BRIDGE = "uart-bridge"
 PORT_USB_SERIAL_JTAG = "usb-serial-jtag"
@@ -188,6 +195,10 @@ class Board:
 
     def _on_line(self, text: str) -> None:
         clean = _ANSI.sub("", text)
+        if self.model is None:
+            m = _ROM_CHIP.match(clean)
+            if m:  # "ESP-ROM:esp32c3-api1-20210207" (the boot banner)
+                self.model = chip_model(m.group(1))
         with self._cond:
             self._line_seq += 1
             seq = self._line_seq
@@ -252,12 +263,14 @@ class Board:
             except (serial.SerialException, OSError) as e:
                 raise ActionError(f"serial write failed: {e}", code="port_error") from None
 
-    def request(self, ctx: JobContext | None, command: str, timeout: float = 3.0) -> VtReply:
-        """Send `@mt <id> <command>` and wait for its reply."""
+    def request(self, ctx: JobContext | None, command: str, timeout: float = 3.0,
+                log_as: str | None = None) -> VtReply:
+        """Send `@mt <id> <command>` and wait for its reply. `log_as`: what the
+        job log shows instead of the command (one carrying a secret)."""
         rid = f"p{next(self._ids)}"
         line = f"@mt {rid} {command}"
         if ctx:
-            ctx.log(f"-> {line}")
+            ctx.log(f"-> @mt {rid} {log_as}" if log_as is not None else f"-> {line}")
         self.write_line(line)
         end = time.monotonic() + timeout
         with self._cond:
@@ -278,12 +291,14 @@ class Board:
             ctx.log(f"<- @mt {rid} {'ok' if reply.ok else 'err'} {json.dumps(reply.payload)}")
         return reply
 
-    def command(self, ctx: JobContext | None, command: str, timeout: float = 3.0):
+    def command(self, ctx: JobContext | None, command: str, timeout: float = 3.0,
+                log_as: str | None = None):
         """Like request(), but an `err` reply is a failed action."""
-        reply = self.request(ctx, command, timeout)
+        reply = self.request(ctx, command, timeout, log_as)
         if not reply.ok:
             msg = reply.payload.get("error") if isinstance(reply.payload, dict) else reply.payload
-            raise ActionFailed(f"device rejected {command!r}: {msg}", code="device_error",
+            shown = log_as if log_as is not None else command
+            raise ActionFailed(f"device rejected {shown!r}: {msg}", code="device_error",
                                result=reply.payload)
         return reply.payload
 

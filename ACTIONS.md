@@ -111,9 +111,11 @@ Tests don't change between the fake server and a real hub board.
 
 | Action | Params | Passes when | Default timeout |
 |---|---|---|---|
-| `flash` | `firmware_dir` (path, required — e.g. `result/` of `nix build .#firmware-c3-release-test` in the server firmware; must be under `ESP32_FIRMWARE_ROOT`/`ESP32_FIRMWARE_ROOTS`/`/nix/store`, or `upload:<id>`, anything else is a 400, see SECURITY.md), `erase` (bool, false), `wait_ready` (bool, true), `baud` (int; ignored on a native port) | esptool succeeds and, with `wait_ready`, the board prints `@mt - ready` (or answers `status`) after reboot | 180 s |
+| `flash` | `firmware_dir` (path, optional — a prebuilt build, e.g. `result/` of `nix build ./firmware#firmware-c3-release-test`; must be under `ESP32_FIRMWARE_ROOT`/`ESP32_FIRMWARE_ROOTS`/`/nix/store`, or `upload:<id>`, anything else is a 400, see SECURITY.md). **Without it** the plugin builds the bundled firmware (below): `variant` (`release-test` default, or `release`), and any of `wifi_ssid`, `wifi_password`, `ip`, `netmask`, `gateway`, `dns` (strings; left out = the build defaults). `erase` (bool, false), `wait_ready` (bool; default true, false for `variant=release`), `baud` (int; ignored on a native port) | (the build succeeds and) esptool succeeds and, with `wait_ready`, the board prints `@mt - ready` (or answers `status`) after reboot | 900 s |
+| `config` | none: read. Any of `wifi_ssid`, `wifi_password`, `ip`, `netmask`, `gateway`, `dns` (strings), `reset` (bool, false), `reboot` (bool, true) | No keys and no `reset`: the board answered `config get` (`result.config`). Otherwise: `config reset` (with `reset=true`), then `config set` for each key, accepted; then (with `reboot`) MT `reboot` and the ready line; `result.config` is the `config get` after it | 60 s |
+| `reboot` | `wait_ready` (bool, true) | MT `reboot` answered and the board printed `@mt - ready` again: a soft reboot, the firmware restarts itself (rules are lost). `reset` is the hard EN-pin reset | 30 s |
 | `reset` | `wait_ready` (bool, true) | The board reboots — EN is pulsed through the adapter's RTS pin on a `uart-bridge` port, esptool's own hard reset on a native `usb-serial-jtag` one — and prints `@mt - ready`. A reboot drops every rule | 30 s |
-| `factory-reset` | — | The board forgets its build-time network state, reboots, and comes back ready with no rules (the fake server: registry, history and rules erased) | 30 s |
+| `factory-reset` | — | The board erases its sensor registry and the network settings saved with `config` (back to the values it was flashed with), reboots, and comes back ready with no rules (the fake server: registry, history and rules erased) | 30 s |
 | `expect` | `script` (string, required; the test's inline block) | A hub board is on the network (a fresh `status` reports an `ip`) and the device accepted every rule line | 30 s |
 | `clear` | — | The device dropped every rule | 10 s |
 | `forget` | `mac` (string, required) | The server forgot that sensor (registry and history), like `DELETE /devices/<mac>` | 10 s |
@@ -122,7 +124,7 @@ What each action does per device:
 
 | Action | hub board | fake server |
 |---|---|---|
-| `flash`, `reset` | yes | `unsupported` (error) — software, no firmware/reset line |
+| `flash`, `reset`, `reboot`, `config` | yes | `unsupported` (error) — software, no firmware/reset line/NVS |
 | `factory-reset` | erases state, reboots | clears registry, history and rules |
 | `expect` | checks the board has an IP (fresh `status`), then relays `rule` lines | applies the server rule language itself (always reachable: no network check) |
 | `clear` | relays `clear` | drops every rule |
@@ -130,6 +132,68 @@ What each action does per device:
 
 The provisioning actions (`ble-advertise`, `broadcast-ssid`) live in the
 ESP32-SENSOR plugin; asking for one here fails with `unknown_action`.
+
+## Network settings: `flash` builds, `config` changes
+
+The server's six network settings (`firmware/docs/mt-control.md`, "Run-time
+config"):
+
+| Key | Value | Build env |
+|---|---|---|
+| `wifi_ssid` | 0-32 bytes (empty: the server joins no network) | `SERVER_WIFI_SSID` |
+| `wifi_password` | empty (open network) or 8-64 bytes; **write-only** | `SERVER_WIFI_PASSWORD` |
+| `ip` | dotted quad, or `dhcp` (then netmask/gateway/dns are unused) | `SERVER_STATIC_IP` |
+| `netmask` | dotted quad, contiguous one bits | `SERVER_STATIC_NETMASK` |
+| `gateway` | dotted quad | `SERVER_STATIC_GATEWAY` |
+| `dns` | dotted quad, or empty (= the gateway) | `SERVER_STATIC_DNS` |
+
+The plugin checks every value the way the firmware does before anything runs; a
+bad one fails the job at once with `bad_request` and `<key>: <why>`.
+
+**`flash` without `firmware_dir`:**
+
+1. `esptool chip-id` on the board's port says the chip: ESP32-C3 → target `c3`,
+   ESP32 → `esp32` (anything else: `unsupported_chip`). The board model in
+   `GET /config` comes from here (or the ROM boot banner).
+2. Settings: the step's keys, else the plugin's build defaults (`POST /config`),
+   else the firmware's Kconfig defaults (no Wi-Fi, `192.168.125.20`,
+   `255.255.255.0`, gateway `.1`, DNS `.9`). An empty `dns` is passed to the
+   build as the gateway's address (the flake reads an empty variable as "keep
+   the default"); the board treats both the same.
+3. `nix build --impure -L --out-link <ESP32_STATE_DIR>/builds/firmware-<target>-<variant>
+   path:<ESP32_FIRMWARE_SRC>#firmware-<target>-<variant>` with the `SERVER_*`
+   variables (one build at a time; the next waits). The build log goes to the
+   job log. No `nix`: `build_unavailable`; a failed build: `build_failed` with the
+   last 40 lines of nix's output in the message.
+4. The out-link's `build/` is flashed as with `firmware_dir`, and reported as
+   `result.firmware_dir`; `result.build` has `variant`, `target`, `chip`,
+   `store_path` and the `settings` used (`password_set`, never the password).
+
+`variant=release` has no MT control: it bakes the settings in, but the board
+can't be configured at run time, and `flash` doesn't wait for a ready line
+unless `wait_ready=true`.
+
+**`config`** speaks MT control proto 3 (`config get|set|reset`) to a board on a
+`-test` build. Values saved on the board override the flashed ones from the next
+boot on, so with keys (or `reset=true`) the plugin reboots the board and waits
+for its ready line (`reboot=false` skips that: the values wait for the next
+reboot, and `config` shows `pending_reboot: true`). Firmware older than proto 3
+answers `unknown command`: the job fails with `proto_too_old`.
+
+```
+ESP32-SERVER: config ip=192.168.125.30 gateway=192.168.125.1
+ESP32-SERVER: config ip=dhcp
+ESP32-SERVER: config reset=true
+ESP32-SERVER: flash ip=192.168.125.30
+```
+
+`result.config` (and `GET /config`'s board entries) look like the firmware's
+`config get`: `{"config":{"wifi_ssid":…,"ip":…,"netmask":…,"gateway":…,"dns":…},
+"build":{…the same keys, the flashed values…},"board":["ip"],"password_set":true,
+"pending_reboot":false}`.
+
+`wifi_password` never comes back: job `params` show it as `***` and the job log
+shows `config set wifi_password ***`.
 
 ## Starting a test
 
@@ -263,12 +327,16 @@ aren't sent.
 | `rule_rejected` | failed | The firmware rejected a rule line (`result.line`, `result.error`) |
 | `not_on_network` | failed | `expect` on a hub board whose fresh `status` has no `ip`: the app can't reach it; no rule was sent (`result.ssid`, `result.status`) |
 | `no_reply` | failed | No MT reply in time: hung firmware or a build without MT control |
-| `device_error` | failed | The firmware answered `err` to `clear`/`forget`, or the fake server doesn't know the MAC given to `forget` |
+| `device_error` | failed | The firmware answered `err` to `clear`/`forget`/`config`/`reboot`, or the fake server doesn't know the MAC given to `forget` |
 | `unknown_device` | (HTTP 404 on `POST /jobs`) | `device=` matched nothing: no hub board and `ESP32_FAKE_HUB=off`, or an unknown MAC/port |
 | `unknown_action` | (HTTP 404 on `POST /jobs`) | Sensor-side actions (`ble-advertise`, `broadcast-ssid`) live in the ESP32-SENSOR plugin |
 | `wrong_plugin` | (HTTP 404 on `POST /jobs`) | `device=sensor`: belongs to the ESP32-SENSOR plugin |
-| `bad_request` | error | `script` has no rule lines; `forget` got a malformed `mac` |
-| `unsupported` | error | `flash` or `reset` on the fake server |
+| `bad_request` | error | `script` has no rule lines; `forget` got a malformed `mac`; a network setting is invalid (`<key>: <why>`); settings or `variant` given together with `firmware_dir` |
+| `proto_too_old` | failed | `config` on firmware without run-time config (MT control proto < 3) |
+| `build_unavailable` | error | `flash` without `firmware_dir`, and no `nix` (or no `flake.nix` in `ESP32_FIRMWARE_SRC`) |
+| `build_failed` | error | `nix build` of the bundled firmware failed (last 40 lines in the message) |
+| `chip_unknown`, `unsupported_chip` | error | `esptool chip-id` failed / named a chip the bundled firmware has no build for |
+| `unsupported` | error | `flash`, `reset`, `reboot` or `config` on the fake server |
 | `bad_firmware` | error | `firmware_dir` has no usable `flasher_args.json` or images |
 | `flash_failed`, `reset_failed`, `tool_missing` | error | esptool failed or isn't installed |
 | `port_closed`, `port_error` | error | The serial port went away |

@@ -55,11 +55,12 @@ class Harness:
 
     def __init__(self, token=None, mt=True, ports=("/dev/fake0",), roles=None,
                  fake_hub="off", transport="softap", macs=None, lock_dir="", role_cache="",
-                 firmware_root=None):
+                 firmware_root=None, protos=None, state_dir=None):
         roles = roles or ("hub",) * len(ports)
         macs = macs or tuple(f"7c:df:a1:a4:8f:{i:02x}" for i in range(len(ports)))
-        self.fws = {p: FakeFirmware(mac=m, mt=mt, role=r, transport=transport)
-                    for i, (p, r, m) in enumerate(zip(ports, roles, macs))}
+        protos = protos or (None,) * len(ports)
+        self.fws = {p: FakeFirmware(mac=m, mt=mt, role=r, transport=transport, proto=pr)
+                    for i, (p, r, m, pr) in enumerate(zip(ports, roles, macs, protos))}
         self.opens = {p: 0 for p in ports}
         self.fw_opens = {}  # per firmware: a USJ board's node index moves, its MAC does not
 
@@ -91,7 +92,9 @@ class Harness:
                                   lock_dir=lock_dir, role_cache=role_cache,
                                   fake_hub_port=0, fake_hub_bind="127.0.0.1", fake_mqtt_port=0,
                                   fake_hub_address="127.0.0.1",
-                                  mdns_advertiser=FakeAdvertiser, log=lambda m: None)
+                                  mdns_advertiser=FakeAdvertiser, log=lambda m: None,
+                                  # never the real ~/.local/state
+                                  state_dir=state_dir or tempfile.mkdtemp())
         self.server = PluginServer(self.plugin, "127.0.0.1", 0, token)
         self.plugin.jobs = self.server.jobs
         self.server.start_background()
@@ -191,8 +194,8 @@ class ContractTests(unittest.TestCase):
     def test_actions_have_schemas(self):
         code, a = self.h.call("GET", "/actions")
         names = {x["name"]: x for x in a["actions"]}
-        self.assertEqual(sorted(names), ["clear", "expect", "factory-reset", "flash",
-                                         "forget", "reset"])
+        self.assertEqual(sorted(names), ["clear", "config", "expect", "factory-reset",
+                                         "flash", "forget", "reboot", "reset"])
         self.assertEqual(names["flash"]["params"]["firmware_dir"]["type"], "path")
         self.assertEqual(names["expect"]["params"]["script"],
                          {"type": "string", "required": True,
@@ -440,7 +443,7 @@ class ActionTests(unittest.TestCase):
         job = self.h.run("reset")
         self.assertEqual(job["state"], "passed", job)
         self.assertEqual(self.fw.reboots, before + 1)
-        self.assertEqual(job["result"]["status"]["proto"], 2)
+        self.assertEqual(job["result"]["status"]["proto"], 3)
 
     def test_reset_fails_without_ready_line(self):
         self.fw.ready_on_boot = False
@@ -613,7 +616,7 @@ class UsjTests(unittest.TestCase):
         job = self.h.run("reset")
         self.assertEqual(job["state"], "passed", job)
         self.assertEqual(self.fw.reboots, before + 1)  # the tool's hard reset, not a pin
-        self.assertEqual(job["result"]["status"]["proto"], 2)
+        self.assertEqual(job["result"]["status"]["proto"], 3)
         with open(self.h.log) as f:
             argv = json.loads(f.readline())
         self.assertIn("flash-id", argv)  # identify only: esptool has no reset command

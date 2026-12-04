@@ -8,9 +8,11 @@ software server**: a software hub (HTTP API on :8092, the live **MQTT feed** —
 server clock every second + temperatures, for TimeAppDemo — on :1883, registry, history, rule language, mDNS `tshub-fake`) while no
 hub board is attached, so app tests don't need a second board.
 
-The **server firmware** is product code and lives in its own repo, not here; its `-test`
-builds include MT control. Build it there and flash the `result/` into a board
-with this plugin's `flash` action.
+The **server firmware** lives in this repo, in [`firmware/`](firmware/README.md)
+(an ESP-IDF project with its own Nix flake: `nix build ./firmware#firmware-c3-release-test`);
+its `-test` builds include MT control. `flash` builds it for you with the network
+settings you give it (see [Build, flash and configure a board](#build-flash-and-configure-a-board)),
+or flashes a prebuilt `result/`.
 
 The `role: sensor` boards belong to the sibling
 MonkeyTester-Plugin-Esp32
@@ -29,6 +31,7 @@ firmware's `…-test` builds include; the server protocol is
 
 ```
 MonkeyTester ──HTTP (plugin API)──► esp32_plugin.py :8093 (Linux or macOS)
+                                     ├── nix build ./firmware ► firmware image
                                      ├── esptool ───────────► flash
                                      ├── serial (MT control) ► ESP32 server boards
                                      └── fake server :8092 HTTP + :1883 MQTT broker
@@ -43,6 +46,7 @@ MonkeyTester ──HTTP (plugin API)──► esp32_plugin.py :8093 (Linux or ma
 | pyserial | the boards' serial consoles | yes |
 | esptool | `flash`, and resetting native USB-Serial-JTAG boards | yes |
 | zeroconf | the fake server's mDNS advertisement | yes |
+| Nix with flakes, at run time | `flash` without `firmware_dir`: building the bundled `firmware/` (ESP-IDF comes from its flake). Linux only (the firmware flake builds on x86_64/aarch64 Linux) | only for that |
 | Membership of the `dialout` group | opening `/dev/ttyUSB*` / `/dev/ttyACM*` | on Linux |
 
 ```bash
@@ -56,7 +60,11 @@ cd ~/Workspace/MonkeyTester-Esp32-Server
 
 Needs Nix with flakes enabled (`experimental-features = nix-command flakes` in
 `~/.config/nix/nix.conf`). The flake brings Python, the Python packages and esptool, so
-there is nothing else to install:
+there is nothing else to install. The plugin's package does **not** bundle `nix`
+itself: building the firmware (`flash` without `firmware_dir`) runs the host's
+`nix`, found on `PATH`, else at `/nix/var/nix/profiles/default/bin/nix` or
+`~/.nix-profile/bin/nix` (a systemd user manager's `PATH` usually lacks
+`~/.nix-profile/bin`), or wherever `ESP32_NIX` points:
 
 ```bash
 nix run .#tests            # unit tests against fake boards
@@ -83,7 +91,8 @@ python3 -m venv .venv
 ```
 
 The plugin finds esptool on `PATH`, else runs `<its python> -m esptool`, so the venv's copy
-is enough.
+is enough. Without Nix, `flash` needs a prebuilt `firmware_dir` (building the bundled
+firmware fails with `build_unavailable`).
 
 ### Serial-port access (Linux)
 
@@ -134,6 +143,14 @@ settings:
 | `ESP32_FAKE_HUB_BIND` | `0.0.0.0` | listen address (LAN on purpose: the sensor board connects over Wi-Fi) |
 | `ESP32_FAKE_HUB_ADDR` | `192.168.125.20` | the address advertised over mDNS and reported as the server's `ip`. Hard-coded (no DHCP auto-detect): update `FAKE_HUB_DEFAULT_ADDR` in `fake_hub.py` or set this variable to your host's IP |
 | `ESP32_FAKE_HUB_MQTT_PORT` | `1883` | MQTT broker port (listens on `ESP32_FAKE_HUB_BIND`); `0` = any free port, `off` = no broker |
+
+Building and configuring boards (see below):
+
+| Variable | Default | |
+|---|---|---|
+| `ESP32_STATE_DIR` | `$XDG_STATE_HOME/monkeytester-esp32-server` (else `~/.local/state/monkeytester-esp32-server`) | the plugin's state: `build_defaults.json` (mode 0600; holds the Wi-Fi password in clear) and `builds/firmware-<target>-<variant>`, the out-links (GC roots) of the firmware it built |
+| `ESP32_FIRMWARE_SRC` | `firmware/` next to `esp32_plugin.py` | the firmware flake `flash` builds (a read-only Nix store copy works: it is used as a `path:` flake) |
+| `ESP32_NIX` | `nix` on `PATH`, then the standard install locations | the nix command line for those builds |
 
 Every environment variable is listed at the top of `esp32_plugin.py`, including
 `ESP32_LOCK_DIR` (default `/tmp/mt-esp32-locks`) and `ESP32_ROLE_CACHE`
@@ -248,9 +265,64 @@ ESP32-SERVER: forget mac=7c:df:a1:a4:8f:44
 AI: VERIFY The dashboard shows no sensors
 ```
 
+## Build, flash and configure a board
+
+The server's network settings — `wifi_ssid`, `wifi_password`, `ip` (or `dhcp`),
+`netmask`, `gateway`, `dns` — are set two ways:
+
+- **At build time**, baked into the firmware `flash` builds. They are the board's
+  defaults. Keys a step leaves out come from the plugin's **build defaults**
+  (`GET`/`POST /config` below), and keys unset there from the firmware's Kconfig
+  defaults (`firmware/main/Kconfig.projbuild`: no Wi-Fi, `192.168.125.20/24`,
+  gateway `.1`, DNS `.9`).
+- **At run time**, on a board running a `-test` build: `config` saves values on the
+  board (NVS), kept across reboots, applied at the next boot (the plugin reboots it
+  for you). `factory-reset` drops them: the board goes back to the values it was
+  flashed with. Release builds take the build-time values only.
+
+```
+ESP32-SERVER: flash ip=192.168.125.30                 # build firmware/ for the board's chip, flash it
+ESP32-SERVER: flash variant=release wifi_ssid=MyNet   # a release build (no MT control)
+ESP32-SERVER: config                                  # read the board's settings
+ESP32-SERVER: config ip=192.168.125.30 gateway=192.168.125.1
+ESP32-SERVER: config ip=dhcp
+ESP32-SERVER: config reset=true                       # back to the flashed values
+ESP32-SERVER: reboot                                  # soft reboot (MT `reboot`)
+```
+
+`flash` without `firmware_dir` reads the chip with `esptool chip-id`
+(ESP32-C3 → `c3`, ESP32 → `esp32`), runs `nix build --impure
+path:<firmware>#firmware-<target>-<variant>` with the `SERVER_*` variables, one
+build at a time, and flashes the result. A cold build takes several minutes (the
+default timeout is 15 min). The settings end up in the build's `sdkconfig` in the
+Nix store, which local users can read.
+
+The password is write-only everywhere: replies show `password_set` only, and a
+job's `params` show it as `***`.
+
+**HTTP** (token like every route but `/health`):
+
+```bash
+curl -s localhost:8093/config          # build defaults + every hub board, read live
+curl -s -X POST localhost:8093/config -H 'Content-Type: application/json' \
+  -d '{"build_defaults":{"wifi_ssid":"MyNet","wifi_password":"secret123","ip":"192.168.125.20"}}'
+```
+
+`GET /config` answers `{"device_config":true,"settings":[…],"variants":["release-test","release"],
+"build_defaults":{…,"password_set":…},"boards":[…]}`; each board entry carries
+`mac`, `device`, `chip`, `port`, `fake` (false), `config` (the effective values),
+`build` (the flashed ones), `board` (keys saved on the board), `password_set`,
+`pending_reboot` and `error` (`null`, `no_answer`, `proto_too_old` or `busy`; with an
+error the other fields are `null`). Boards are read in parallel, 2 s each; the fake
+server isn't listed. `POST /config {"build_defaults":{…}}` merges into the saved
+defaults: `null` unsets a key, a missing `wifi_password` stays as it was; a bad
+value is `400 {"error":"bad_request","message":"<key>: <why>"}`. It answers with
+the new `GET /config` body. Board operations go through the job API like test
+steps: `POST /jobs {"device":"<mac>","action":"config","params":{"ip":"192.168.125.30"}}`.
+
 ## What it does
 
-See [ACTIONS.md](ACTIONS.md) for the actions (`flash`, `reset`,
+See [ACTIONS.md](ACTIONS.md) for the actions (`flash`, `config`, `reboot`, `reset`,
 `factory-reset`, `expect`, `clear`, `forget`), the fake server and the roles.
 In short:
 
@@ -259,8 +331,11 @@ In short:
   number) and, while it runs, the **fake server** (`tshub-fake`). `device=hub`
   or `server` (the default) resolves to the one hub board, or the fake when none
   is attached; `device=sensor` is answered with `wrong_plugin`.
-- **flash** takes a prebuilt ESP-IDF build directory — e.g. the `result/` of
-  `nix build .#firmware-c3-release-test` in the server firmware.
+- **flash** builds the bundled firmware with your network settings and flashes
+  it, or takes a prebuilt ESP-IDF build directory — e.g. the `result/` of
+  `nix build ./firmware#firmware-c3-release-test`.
+- **config** reads or changes the network settings saved on the board, then
+  reboots it; **reboot** is a soft reboot over MT control.
 - **expect** is a relay on a board (the rule language belongs to the firmware,
   its `docs/server-protocol.md` + `docs/mt-control.md`); on the fake
   server the plugin applies the hub rule language itself, including the
@@ -268,11 +343,12 @@ In short:
   frozen, a topic's payload replaced, a `sequence` of readings).
 - **forget** makes the server (real or fake) drop one sensor from its registry
   and history, like `DELETE /devices/<mac>`.
-- **factory-reset** erases the registry, history and rules and reboots.
+- **factory-reset** erases the registry, history, rules and the network settings
+  saved on the board, and reboots.
 
 Job outcomes follow the contract: `passed`; `failed` when the board rejected a
 rule or didn't answer over MT control; `timeout`; `error` when the plugin
-itself couldn't do it (bad firmware dir, esptool failure, port gone).
+itself couldn't do it (bad firmware dir, build failure, esptool failure, port gone).
 
 ## Layout
 
@@ -281,8 +357,10 @@ itself couldn't do it (bad firmware dir, esptool failure, port gone).
 | `plugin_server.py` | The generic plugin API server: jobs, long-poll waits, events, uploads. No ESP32 code. |
 | `docs_page.py` | Renders README.md into the `GET /docs` HTML page. Shared verbatim by every MonkeyTester plugin; don't edit the copy here. |
 | `security.py` | Bind/token policy and request-input validators (MAC, serial port, job/upload ids, contained paths); identical in both ESP32 plugin repos. See [SECURITY.md](SECURITY.md). |
-| `esp32_plugin.py` | Board discovery, role ownership, actions, flashing, the fake server, `main()` |
+| `esp32_plugin.py` | Board discovery, role ownership, actions, flashing, building the bundled firmware, `GET`/`POST /config`, the fake server, `main()` |
+| `device_config.py` | The six network settings: their checks (the firmware's own), Kconfig defaults, `build_defaults.json`, the `nix build` command |
+| `firmware/` | The server firmware (ESP-IDF, C) with its own flake, docs (`firmware/docs/mt-control.md`, `server-protocol.md`) and host tests (`bash firmware/test/host/run.sh`) |
 | `fake_hub.py` | The fake server: hub HTTP API, MQTT topics and `mqtt` directives, registry/history, rule language, mDNS |
 | `fake_mqtt.py` | The fake server's MQTT 3.1.1 broker (standard library; the hub is its only publisher) |
 | `board.py` | One board on one serial port: its transport (`port_kind`: UART bridge or native USB-Serial-JTAG), reader thread, MT control, reset |
-| `tests/` | Contract and action tests with fake boards (`fake_board.py`) and the fake server; `test_hub.py` covers the server roles, the fake server and the split ownership; `test_mqtt.py` the MQTT feed and directives through a real client (`mqtt_client.py`) |
+| `tests/` | Contract and action tests with fake boards (`fake_board.py`) and the fake server; `test_hub.py` covers the server roles, the fake server and the split ownership; `test_mqtt.py` the MQTT feed and directives through a real client (`mqtt_client.py`); `test_device_config.py` `config`/`reboot`, building with `fake_nix.py`, and `/config` |

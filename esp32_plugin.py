@@ -55,6 +55,17 @@ Environment:
                      plugin (default /tmp/mt-esp32-locks)
   ESP32_ROLE_CACHE   JSON {board key -> role} shared with the ESP32-SENSOR
                      plugin (default /tmp/mt-esp32-roles.json)
+  ESP32_STATE_DIR    the plugin's own state: build_defaults.json (POST /config)
+                     and the out-links of the firmware it builds (default
+                     $XDG_STATE_HOME/monkeytester-esp32-server, else
+                     ~/.local/state/monkeytester-esp32-server)
+  ESP32_FIRMWARE_SRC the server firmware flake `flash` builds when it gets no
+                     firmware_dir (default: firmware/ next to this file; a
+                     read-only Nix store copy works)
+  ESP32_NIX          the nix command for those builds (default: `nix` on PATH,
+                     else /nix/var/nix/profiles/default/bin/nix or
+                     ~/.nix-profile/bin/nix); without one, such a `flash` fails
+                     with build_unavailable
 """
 
 from __future__ import annotations
@@ -75,9 +86,10 @@ import tempfile
 import threading
 import time
 
+import device_config as dc
 import plugin_server as ps
 import security
-from board import PORT_USB_SERIAL_JTAG, PORT_UART_BRIDGE, Board, port_kind
+from board import PORT_USB_SERIAL_JTAG, PORT_UART_BRIDGE, Board, chip_model, port_kind
 from fake_hub import FAKE_HUB_DEFAULT_BIND, FAKE_HUB_ID, MAC_RE, FakeHub
 from plugin_server import (Action, ActionError, ActionFailed, HttpError, JobContext,
                            Param, Plugin, PluginServer, Uploads)
@@ -112,6 +124,17 @@ ROLE_CACHE_DEFAULT = "/tmp/mt-esp32-roles.json"  # nosec B108 - shared protocol 
 # `@mt - ready` line (a port open resets a CP2102N board; it boots in <1 s).
 IDENTIFY_READY_WAIT_S = 3.0
 _MAC_IN_NAME = re.compile(r"[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5}")
+HERE = os.path.dirname(os.path.abspath(__file__))
+# GET /config: how long each board gets to answer `config get`.
+CONFIG_GET_TIMEOUT_S = 2.0
+# MT control proto that has `config get|set|reset`.
+CONFIG_PROTO = 3
+
+
+def _default_state_dir() -> str:
+    base = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"),
+                                                            ".local", "state")
+    return os.path.join(base, "monkeytester-esp32-server")
 
 
 def _env_int(name, default):
@@ -342,13 +365,23 @@ def esptool_reset_argv(port: str) -> list:
     return esptool_command() + ["--port", port, "--after", "hard_reset", "flash-id"]
 
 
-def run_tool(ctx: JobContext, argv: list) -> tuple[int, str]:
+def esptool_chip_argv(port: str) -> list:
+    """Read the chip type (`chip-id`; writes nothing, ends with esptool's hard
+    reset)."""
+    security.check_argv_value(port)
+    return esptool_command() + ["--port", port, "chip-id"]
+
+
+def run_tool(ctx: JobContext, argv: list, env: dict | None = None) -> tuple[int, str]:
+    """Run a tool, its output into the job log. `env` (the whole environment)
+    never reaches the log: it may carry the Wi-Fi password for a build."""
     ctx.log("$ " + " ".join(shlex.quote(a) for a in argv))
     try:
         # argv list, no shell: values from requests/firmware dirs were validated
         # (build_flash_argv, security.check_argv_value).
         proc = subprocess.Popen(argv, stdout=subprocess.PIPE,  # nosec B603
-                                stderr=subprocess.STDOUT, text=True, errors="replace")
+                                stderr=subprocess.STDOUT, text=True, errors="replace",
+                                env=env)
     except FileNotFoundError as e:
         raise ActionError(f"can't run {argv[0]}: {e}", code="tool_missing") from None
     out = []
@@ -392,8 +425,17 @@ class Esp32Plugin(Plugin):
                  open_serial=None, firmware_root=None, rescan=True,
                  fake_hub_mode=None, fake_hub_port=None, fake_hub_bind=None,
                  fake_hub_address=None, mdns_advertiser=None, log=None,
-                 lock_dir=None, role_cache=None, fake_mqtt_port=None):
+                 lock_dir=None, role_cache=None, fake_mqtt_port=None,
+                 state_dir=None, firmware_src=None):
         super().__init__()
+        # The plugin's own state (build defaults, build out-links) and the
+        # bundled firmware `flash` builds when it gets no firmware_dir.
+        self.state_dir = state_dir or os.environ.get("ESP32_STATE_DIR") or _default_state_dir()
+        self.firmware_src = firmware_src or os.environ.get("ESP32_FIRMWARE_SRC") or \
+            os.path.join(HERE, "firmware")
+        self.build_defaults = dc.BuildDefaults(
+            self.state_dir, os.path.join(self.firmware_src, "main", "Kconfig.projbuild"))
+        self._build_lock = threading.Lock()  # one nix build at a time
         if os.environ.get("PLUGIN_UPLOAD_DIR"):
             self.uploads = Uploads(os.environ["PLUGIN_UPLOAD_DIR"])
         self.port_specs = ports if ports is not None else self._default_port_specs()
@@ -879,18 +921,46 @@ class Esp32Plugin(Plugin):
     def _build_actions(self) -> dict:
         acts = [
             Action("flash",
-                   "Write a prebuilt ESP-IDF firmware directory (containing flasher_args.json, "
-                   "e.g. a Nix `result/` or `result/build`) to the board, then wait for the "
-                   "firmware's `@mt - ready` line.",
+                   "Write firmware to the board, then wait for the firmware's `@mt - ready` "
+                   "line. With `firmware_dir`: a prebuilt ESP-IDF build directory (containing "
+                   "flasher_args.json, e.g. a Nix `result/` or `result/build`). Without it: "
+                   "the plugin builds its bundled server firmware (`nix build` of firmware/, "
+                   "target from the board's chip) with the network settings given here, "
+                   "the rest from the plugin's build defaults (GET /config), and flashes that.",
                    self.act_flash,
-                   {"firmware_dir": Param("path", "build directory on the plugin host, "
-                                          "or upload:<id>", required=True),
+                   {"firmware_dir": Param("path", "prebuilt build directory on the plugin host, "
+                                          "or upload:<id>; leave out to build the bundled "
+                                          "firmware"),
+                    "variant": Param("enum", "bundled build: release-test (MT control, "
+                                     "run-time config) or release (no MT control)",
+                                     default=dc.DEFAULT_VARIANT, values=list(dc.VARIANTS)),
+                    **self._settings_params("bundled build: "),
                     "erase": Param("bool", "erase the whole flash first (also clears NVS)",
                                    default=False),
-                    "wait_ready": Param("bool", "require the MT ready line after boot",
-                                        default=True),
+                    "wait_ready": Param("bool", "require the MT ready line after boot "
+                                        "(default true; false for variant=release, which "
+                                        "has no MT control)"),
                     "baud": Param("int", "esptool baud rate", default=None)},
-                   default_timeout_ms=180_000),
+                   default_timeout_ms=900_000, secret=("wifi_password",)),
+            Action("config",
+                   "Read or change the network settings saved on the hub board (MT control "
+                   "proto 3, -test builds). No keys: returns the board's `config get`. With "
+                   "keys: `config set` for each one, then a reboot (they take effect at boot) "
+                   "and the new `config get`. `reset=true` first drops every value saved on "
+                   "the board (back to the values it was flashed with).",
+                   self.act_config,
+                   {**self._settings_params(""),
+                    "reset": Param("bool", "drop the values saved on the board first",
+                                   default=False),
+                    "reboot": Param("bool", "reboot after a change and wait until ready",
+                                    default=True)},
+                   default_timeout_ms=60_000, secret=("wifi_password",)),
+            Action("reboot",
+                   "Soft reboot over MT control (`reboot`), then wait until the board is "
+                   "ready. Unlike `reset` (a hard EN-pin reset) the firmware restarts itself.",
+                   self.act_reboot,
+                   {"wait_ready": Param("bool", "require the MT ready line", default=True)},
+                   default_timeout_ms=30_000),
             Action("reset", "Hard-reset the board through EN and wait until it is ready. "
                    "Clears every expectation.",
                    self.act_reset,
@@ -927,6 +997,18 @@ class Esp32Plugin(Plugin):
                    default_timeout_ms=10_000),
         ]
         return {a.name: a for a in acts}
+
+    @staticmethod
+    def _settings_params(prefix: str) -> dict:
+        return {
+            "wifi_ssid": Param("string", prefix + "Wi-Fi network (at most 32 bytes)"),
+            "wifi_password": Param("string", prefix + "WPA2 password: empty (open network) "
+                                   "or 8-64 bytes; never shown back"),
+            "ip": Param("string", prefix + "static IPv4 address, or dhcp"),
+            "netmask": Param("string", prefix + "static netmask (e.g. 255.255.255.0)"),
+            "gateway": Param("string", prefix + "default route"),
+            "dns": Param("string", prefix + "resolver (empty = the gateway)"),
+        }
 
     # helpers
 
@@ -981,10 +1063,90 @@ class Esp32Plugin(Plugin):
             b.id = b.mac
         return dict(b.status or {})
 
+    # ── building the bundled firmware ─────────────────────────
+
+    def _detect_chip(self, ctx: JobContext, b: Board) -> str:
+        """The board's chip from `esptool chip-id` (ESP32-C3, ESP32, ...)."""
+        argv = esptool_chip_argv(b.port)
+        b.pause()
+        try:
+            rc, out = run_tool(ctx, argv)
+        finally:
+            try:
+                self._reopen_after_tool(ctx, b)
+            except Exception as e:  # noqa: BLE001
+                raise ActionError(f"couldn't reopen {b.port} after esptool: {e}",
+                                  code="port_error") from None
+        if rc != 0:
+            tail = "\n".join(out.splitlines()[-5:])
+            raise ActionError(f"esptool chip-id exited {rc}: {tail}", code="chip_unknown")
+        chip = dc.chip_from_esptool(out)
+        if not chip:
+            raise ActionError("esptool chip-id didn't say which chip this is",
+                              code="chip_unknown")
+        b.model = chip_model(chip)
+        return chip
+
+    def _build_bundled(self, ctx: JobContext, b: Board, p: dict) -> tuple[str, dict]:
+        """nix build of the bundled firmware for this board's chip with the
+        settings (params over build defaults over Kconfig defaults). Returns the
+        out-link and what was built (no password)."""
+        variant = p.get("variant") or dc.DEFAULT_VARIANT
+        try:
+            given = dc.checked_settings(p)
+        except ValueError as e:
+            raise ActionError(str(e), code="bad_request") from None
+        nix = dc.nix_command()
+        if nix is None:
+            raise ActionError("can't build the firmware: nix is not on the plugin's PATH "
+                              "(install Nix, or set ESP32_NIX); pass a prebuilt "
+                              "firmware_dir instead", code="build_unavailable")
+        if not os.path.isfile(os.path.join(self.firmware_src, "flake.nix")):
+            raise ActionError(f"can't build the firmware: no flake.nix in {self.firmware_src} "
+                              "(ESP32_FIRMWARE_SRC)", code="build_unavailable")
+        settings = self.build_defaults.effective()
+        settings.update(given)
+        chip = self._detect_chip(ctx, b)
+        target = dc.target_for_chip(chip)
+        if target is None:
+            raise ActionError(f"the bundled firmware has no build for {chip} "
+                              "(ESP32-C3 and ESP32 only)", code="unsupported_chip")
+        builds = os.path.join(self.state_dir, "builds")
+        os.makedirs(builds, mode=0o700, exist_ok=True)
+        out_link = os.path.join(builds, f"firmware-{target}-{variant}")
+        argv = dc.nix_build_argv(nix, self.firmware_src, target, variant, out_link)
+        env = dict(os.environ)
+        env.update(dc.build_env(settings))
+        shown = dc.public(settings)
+        ctx.log(f"building {variant} for {chip}: " + ", ".join(
+            f"{k}={v}" for k, v in shown.items()))
+        while not self._build_lock.acquire(timeout=0.2):  # one build at a time
+            ctx.check()
+        try:
+            rc, out = run_tool(ctx, argv, env=env)
+        finally:
+            self._build_lock.release()
+        if rc != 0:
+            tail = "\n".join(out.splitlines()[-dc.BUILD_TAIL_LINES:])
+            raise ActionError(f"nix build exited {rc}:\n{tail}", code="build_failed")
+        return out_link, {"variant": variant, "target": target, "chip": chip,
+                          "settings": shown, "store_path": os.path.realpath(out_link)}
+
     def act_flash(self, ctx: JobContext, p: dict):
         self._not_on_fake_hub(ctx, "flash")
         b: Board = ctx.device
-        build_dir, args = find_flasher_args(p["firmware_dir"])
+        built = None
+        if p["firmware_dir"]:
+            extra = [k for k in dc.SETTINGS if p.get(k) is not None]
+            if p.get("variant") not in (None, dc.DEFAULT_VARIANT):
+                extra.append("variant")
+            if extra:
+                raise ActionError(f"{', '.join(extra)}: only for a firmware the plugin "
+                                  "builds (leave out firmware_dir)", code="bad_request")
+            firmware_dir = p["firmware_dir"]
+        else:
+            firmware_dir, built = self._build_bundled(ctx, b, p)
+        build_dir, args = find_flasher_args(firmware_dir)
         argv = build_flash_argv(b.port, build_dir, args,
                                 p["baud"] or self.flash_baud, p["erase"], b.kind)
         ctx.log(f"flashing {build_dir} -> {b.port}")
@@ -1005,10 +1167,137 @@ class Esp32Plugin(Plugin):
         if chip:
             b.model = chip.upper().replace("ESP32C", "ESP32-C").replace("ESP32S", "ESP32-S")
         result = {"firmware_dir": build_dir, "chip": chip}
-        if p["wait_ready"]:
+        wait_ready = p["wait_ready"]
+        if built is not None:
+            result["build"] = built
+            if wait_ready is None:
+                wait_ready = built["variant"] != "release"  # no MT control in release
+        if wait_ready is None:
+            wait_ready = True
+        if wait_ready:
             # esptool resets the board at the end; the port reopened right after.
             result["status"] = self._wait_ready_line(ctx, b, seq, probe_after=3.0)
         return result
+
+    # ── run-time config, soft reboot ──────────────────────────
+
+    def _mt_config(self, ctx: JobContext, b: Board, command: str, log_as: str | None = None):
+        """One `config …` request; an `unknown command` answer means firmware
+        older than proto 3."""
+        reply = b.request(ctx, command, log_as=log_as)
+        if reply.ok:
+            return reply.payload
+        msg = reply.payload.get("error") if isinstance(reply.payload, dict) else reply.payload
+        if msg == "unknown command":
+            raise ActionFailed("the board's firmware has no run-time config (MT control "
+                               f"proto {CONFIG_PROTO} or later needed): flash a current "
+                               "release-test build", code="proto_too_old",
+                               result={"error": msg})
+        shown = log_as if log_as is not None else command
+        raise ActionFailed(f"device rejected {shown!r}: {msg}", code="device_error",
+                           result=reply.payload)
+
+    def _soft_reboot(self, ctx: JobContext, b: Board, wait_ready: bool = True) -> dict:
+        seq = b.line_seq
+        reply = b.command(ctx, "reboot")
+        if not (isinstance(reply, dict) and reply.get("rebooting")):
+            raise ActionFailed(f"unexpected reply to reboot: {reply}", result={"reply": reply})
+        if wait_ready:
+            return self._wait_ready_line(ctx, b, seq)
+        return {}
+
+    def act_config(self, ctx: JobContext, p: dict):
+        self._not_on_fake_hub(ctx, "config")
+        b: Board = ctx.device
+        try:
+            values = dc.checked_settings(p)
+        except ValueError as e:
+            raise ActionError(str(e), code="bad_request") from None
+        if not values and not p["reset"]:
+            return {"config": self._mt_config(ctx, b, "config get")}
+        result = {"reset": bool(p["reset"]), "saved": list(values)}
+        if p["reset"]:
+            self._mt_config(ctx, b, "config reset")
+        for key, value in values.items():
+            log_as = f"config set {key} ***" if key == "wifi_password" else None
+            self._mt_config(ctx, b, f"config set {key} {value}", log_as)
+        if p["reboot"]:
+            result["status"] = self._soft_reboot(ctx, b)
+        result["rebooted"] = bool(p["reboot"])
+        result["config"] = self._mt_config(ctx, b, "config get")
+        return result
+
+    def act_reboot(self, ctx: JobContext, p: dict):
+        self._not_on_fake_hub(ctx, "reboot")
+        status = self._soft_reboot(ctx, ctx.device, p["wait_ready"])
+        return {"status": status} if p["wait_ready"] else {}
+
+    # ── GET/POST /config ──────────────────────────────────────
+
+    def _board_config(self, b: Board) -> dict:
+        st = b.status or {}
+        entry = {"mac": b.mac, "device": st.get("device"), "chip": b.model,
+                 "port": b.port, "fake": False, "config": None, "build": None,
+                 "board": None, "password_set": None, "pending_reboot": None,
+                 "error": None}
+        if b._paused.is_set():
+            entry["error"] = "busy"  # esptool has the port (flash/reset running)
+            return entry
+        try:
+            reply = b.request(None, "config get", timeout=CONFIG_GET_TIMEOUT_S)
+        except (ActionFailed, ActionError):
+            entry["error"] = "no_answer"
+            return entry
+        payload = reply.payload if isinstance(reply.payload, dict) else {}
+        if not reply.ok or not isinstance(payload.get("config"), dict):
+            entry["error"] = ("proto_too_old" if payload.get("error") == "unknown command"
+                              else "no_answer")
+            return entry
+        for k in ("config", "build"):
+            v = payload.get(k)
+            entry[k] = {s: v.get(s, "") for s in dc.READABLE} if isinstance(v, dict) else None
+        entry["board"] = [k for k in payload.get("board") or [] if k in dc.SETTINGS]
+        entry["password_set"] = bool(payload.get("password_set"))
+        entry["pending_reboot"] = bool(payload.get("pending_reboot"))
+        return entry
+
+    def config_get(self) -> dict:
+        boards = [b for b in self.boards()
+                  if b.online and b.mt and self._owns(b.role)]
+        entries: list = [None] * len(boards)
+
+        def read(i, b):
+            entries[i] = self._board_config(b)
+
+        threads = [threading.Thread(target=read, args=(i, b), daemon=True)
+                   for i, b in enumerate(boards)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(CONFIG_GET_TIMEOUT_S + 2)
+        for i, b in enumerate(boards):
+            if entries[i] is None:  # stuck past its timeout
+                entries[i] = {"mac": b.mac, "device": (b.status or {}).get("device"),
+                              "chip": b.model, "port": b.port, "fake": False,
+                              "config": None, "build": None, "board": None,
+                              "password_set": None, "pending_reboot": None,
+                              "error": "no_answer"}
+        return {"device_config": True,
+                "settings": list(dc.SETTINGS),
+                "variants": list(dc.VARIANTS),
+                "build_defaults": dc.public(self.build_defaults.effective()),
+                "boards": entries}
+
+    def config_post(self, body) -> dict:
+        if not isinstance(body, dict) or set(body) != {"build_defaults"} \
+                or not isinstance(body["build_defaults"], dict):
+            raise HttpError(400, "bad_request",
+                            'expected {"build_defaults": {<key>: <value>|null, ...}}')
+        try:
+            self.build_defaults.merge(body["build_defaults"])
+        except ValueError as e:
+            raise HttpError(400, "bad_request", str(e)) from None
+        return self.config_get()
 
     def act_reset(self, ctx: JobContext, p: dict):
         self._not_on_fake_hub(ctx, "reset")

@@ -48,7 +48,10 @@ else:
     # falls back to the MAC; that is not a failure.
     print(f"Identify on {port}: nothing written")
     if cmd == "chip-id":
-        print("No chip id (ESP32-C3): falling back to the MAC")
+        # esptool v5's wording; FAKE_ESPTOOL_CHIP picks the chip.
+        chip = os.environ.get("FAKE_ESPTOOL_CHIP", "ESP32-C3 (QFN32) (revision v0.4)")
+        print(f"Chip type:          {chip}")
+        print("Warning: ESP32-C3 has no chip ID. Reading MAC address instead.")
 
 print("Hard resetting via RTS pin...")
 sys.exit(int(os.environ.get("FAKE_ESPTOOL_RC", "0")))
