@@ -20,3 +20,5 @@ result-*
 # Host tests
 test/host/test_server_core
 test/host/test_mt_rules
+test/host/test_mqtt_codec
+test/host/test_mqtt_broker
