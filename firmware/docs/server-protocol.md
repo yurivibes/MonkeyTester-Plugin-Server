@@ -6,34 +6,56 @@ connects to a sensor over Wi-Fi. Sensors have no HTTP server any more; they push
 their readings to the server.
 
 ```
- sensor ──POST /report──▶  server  ◀──GET /devices, /devices/<mac>/history── app
-   ▲                                                                     │
-   └──────────────── BLE provisioning (docs/ble-provisioning.md) ────────┘
+ sensor ──POST /report──▶  server ◀──HTTP GET /devices (poll), history, DELETE── TemperatureSensor-App
+   ▲                         ║
+   │                         ╚══MQTT live: time + temperatures══▶ TimeAppDemo
+   │                             (found via mDNS _tsserver._tcp, TXT mqtt=1883)
+   └──────────── BLE provisioning (docs/ble-provisioning.md) ── TemperatureSensor-App
 ```
 
+Sensors report over HTTP. The server serves two kinds of client:
+
+- **HTTP API** (section 4): TemperatureSensor-App — unchanged, it keeps polling
+  `GET /devices`.
+- **MQTT live feed** (section 4a) from a broker that runs **on the server
+  itself**: the server's **clock** (`mt/system/time`, every second) and the
+  sensors' **temperatures** (`mt/device/<mac>`). First client:
+  TimeAppDemo, which finds the server over mDNS.
+
 Repos: server firmware = `Esp32-Server`; sensor firmware =
-`Esp32-Sensor` (BLE provisioning, `POST /report` client); app =
-`TemperatureSensor-App`; test plugin = `MonkeyTester-Esp32` (drives both
-boards, and a fake server when no server board is attached).
+`Esp32-Sensor` (BLE provisioning, `POST /report` client); apps =
+`TemperatureSensor-App` (HTTP) and `TimeAppDemo` (MQTT); test plugin =
+`MonkeyTester-Plugin-Server` (drives the server board, and a fake server when
+no server board is attached).
 
 ## 1. Discovery (mDNS / DNS-SD)
 
-- The server advertises service type **`_tsserver._tcp`**, port **80**.
+- The server advertises service type **`_tsserver._tcp`**, port **80** (its
+  HTTP port).
 - Instance name and hostname: **`tsserver-<last 6 hex digits of the STA MAC>`**,
   lower case (e.g. `tsserver-1a2b3c`, `tsserver-1a2b3c.local`).
-- TXT records: `proto=1`, `mac=<aa:bb:cc:dd:ee:ff>`, `fw=<version>`.
+- TXT records: `proto=1`, `mac=<aa:bb:cc:dd:ee:ff>`, `fw=<version>`,
+  **`mqtt=<port>`** — the TCP port of the server's MQTT broker (section 4a),
+  `1883` on a board. A client must take the port from TXT (or `/info.json`),
+  never assume 1883: the MonkeyTester fake server may use another one.
 - **Sensors** browse `_tsserver._tcp` after they get an IP and use the first
   answer. They re-browse after 3 consecutive failed reports and every 5 min
   while no server is known. A build-time override (`SERVER_HOST`, empty = use mDNS)
   skips discovery.
 - **The server has a fixed address** by default: `192.168.125.20`
   (`WIFI_STATIC_IP`, DHCP when built with that option empty).
-- **The app does not browse** (for now). It uses a fixed default server address
-  (it should be the server's `192.168.125.20`), and Settings has a manual
-  "Server address" (host or IP, optional `:port`) that wins when set. iOS still
-  needs `NSLocalNetworkUsageDescription` to reach the server; the app raises the
-  Local Network prompt on the setup intro sheet.
-- One server per network is assumed. If several answer, sensors use the first.
+- **MQTT clients (TimeAppDemo) browse `_tsserver._tcp`** (Android
+  `NsdManager`, iOS `NWBrowser`; iOS needs `NSLocalNetworkUsageDescription` and
+  `NSBonjourServices = ["_tsserver._tcp"]` in Info.plist — no restricted
+  entitlement). From the answer they take the host address and the MQTT port
+  (TXT `mqtt`).
+- **TemperatureSensor-App does not browse** (unchanged): it uses a fixed default
+  server address (it should be the server's `192.168.125.20`), and Settings has
+  a manual "Server address" (host or IP, optional `:port`) that wins when set.
+  iOS still needs `NSLocalNetworkUsageDescription` to reach the server; the app
+  raises the Local Network prompt on the setup intro sheet.
+- One server per network is assumed. If several answer, clients use the
+  first.
 
 ## 2. Sensor → server: `POST /report`
 
@@ -92,10 +114,12 @@ All responses are `application/json`. CORS is not needed (native app).
 
 ```json
 {"proto":1,"role":"server","device":"tsserver-1a2b3c","mac":"aa:bb:cc:1a:2b:3c",
- "fw":"0.1.0","ip":"192.168.125.20","time_synced":true,"sensors":2}
+ "fw":"0.1.0","ip":"192.168.125.20","time_synced":true,"sensors":2,"mqtt":1883}
 ```
 
 The app uses it to check a configured server address ("is this a server?").
+`mqtt` is the broker port, the same value as the mDNS TXT record (0 when the
+broker is not running).
 
 ### `GET /devices`
 
@@ -108,7 +132,7 @@ Every known sensor, sorted by `mac`:
 ```
 
 `temperature_c`/`ok`/`err` are from the last report. `[]` when no sensor has
-reported. The app polls this every 5 s for the dashboard.
+reported. TemperatureSensor-App polls this every 5 s for the dashboard.
 
 ### `GET /devices/<mac>`
 
@@ -132,7 +156,62 @@ Forget a sensor (registry + history). `200 {"ok":true}`, `404` if unknown. A
 sensor that is still running re-registers on its next report; the app removes
 it from its own list as well and simply ignores macs it does not track.
 
-## 5. How the app uses it
+## 4a. Live feed over MQTT (time + temperatures)
+
+The server runs an **MQTT broker** (ESP-IDF `espressif/mosquitto` component)
+and is the only publisher on it. Clients (TimeAppDemo) connect as plain
+clients and subscribe; they never publish.
+
+- **Broker:** TCP port `CONFIG_SERVER_MQTT_PORT` (default **1883**, advertised
+  as TXT `mqtt=` and `/info.json` `mqtt`). MQTT **3.1.1**, no TLS, no
+  authentication (like the HTTP API: home network only). At most
+  `CONFIG_SERVER_MQTT_MAX_CLIENTS` (default 4) clients; more are refused.
+- **Publisher:** the server publishes as client id `<device>`
+  (`tsserver-1a2b3c`). Everything is **QoS 0, retained**, so a client that
+  subscribes gets the full current state at once and then every change.
+- **Topics** (`<mac>` lower case with colons, like the HTTP paths). The root
+  `mt` (MonkeyTester) is app-neutral on purpose: the feed is not tied to one
+  app, any app project can subscribe to it. There is one server per network
+  and it owns its own broker, so topics carry **no server name**: server-wide
+  data lives under `mt/system/`, per-sensor data under `mt/device/`.
+
+| Topic | Payload | Published |
+|---|---|---|
+| `mt/system/info` | the `GET /info.json` object | at broker start, and whenever a field changes (`sensors`, `ip`, `time_synced`) |
+| `mt/system/time` | `{"time":"10:22PM"}` — the display string | **every second** once SNTP has synced (on the second boundary), and at broker start; **nothing** before the first sync |
+| `mt/device/<mac>` | one `GET /devices/<mac>` entry | on every stored report of that sensor; when its `online` turns false; at broker start for every registry entry |
+| `mt/device/<mac>` | **empty** (zero bytes, retained) | when the sensor is forgotten (`DELETE /devices/<mac>`, `forget`, `factory-reset`) or evicted — clears the retained message |
+
+  ```
+  mt/system/time
+  {"time":"10:22PM"}
+
+  mt/device/7c:df:a1:a4:8f:44
+  {"mac":"7c:df:a1:a4:8f:44","device":"ts-a1a48f44","ip":"192.168.125.6",
+   "fw":"0.2.0","online":true,"age_s":0,"last_seen_ms":1793920000000,
+   "temperature_c":21.5,"ok":true,"err":0}
+  ```
+
+- `time`: the server formats its clock for display and the client shows the
+  string **exactly as sent** — no parsing, no time zone or 12/24 h handling in
+  the app. Format: 12-hour, no leading zero, no space: `9:07AM`, `10:22PM`,
+  `12:05AM`, in the server's time zone (`CONFIG_SERVER_TZ`, a POSIX TZ string,
+  default `UTC0`). Until SNTP has synced the server publishes **no** time
+  message. A client with no time message shows `--:--`.
+- `age_s` is the value **at publish time**. Clients use `online` (republished
+  when it turns false) rather than ageing `age_s` themselves.
+- **Clients** subscribe to what they need — `mt/system/time`,
+  `mt/system/info`, `mt/device/+`, or `mt/#` — keep-alive
+  ≤ 30 s, clean session. An empty payload on `devices/<mac>` means the sensor
+  is gone. Losing the connection means the server is unreachable: reconnect
+  with back-off (1 s doubling to 30 s) and re-browse mDNS after 3 failures.
+- Anything a client publishes is not part of the API; the server ignores it.
+- History (`GET /devices/<mac>/history`) and `DELETE /devices/<mac>` stay
+  HTTP-only.
+
+## 5. How the apps use it
+
+TemperatureSensor-App (HTTP only):
 
 - **Provisioning:** BLE as before (docs/ble-provisioning.md in
   `Esp32-Sensor`). Setup does not contact the server: after the board
@@ -145,6 +224,15 @@ it from its own list as well and simply ignores macs it does not track.
   locally.
 - **History:** `GET /devices/<mac>/history` is available; the app may add a
   chart later (not part of this change).
+
+TimeAppDemo (MQTT only):
+
+- **Finding the server:** mDNS `_tsserver._tcp` (section 1): host and
+  TXT `mqtt` port.
+- **Live view:** subscribes to `mt/system/time` and shows its `time` string
+  exactly as sent; `--:--` until a time message arrives (no server found, not
+  connected, or no time published) and when the retained message is cleared.
+  Reconnects as in 4a.
 
 ## 6. Test control (MT control)
 
@@ -165,8 +253,10 @@ filled with the server's values). Rules apply to `/devices`, `/devices/<mac>`,
 `/devices/<mac>/history`, `/info.json` and also `POST /report` (e.g.
 `POST /report -> 500` to make the server refuse sensors). On the server `<METHOD>`
 may also be `DELETE` (for `DELETE /devices/<mac>`); `{ts_ms}` is the server's
-epoch time in ms (0 until SNTP sync). Directives: only `wifi on|off` (no
-`mqtt`).
+epoch time in ms (0 until SNTP sync). Directives: `wifi on|off` and the
+**`mqtt …` directives for the broker** (mt-control.md, "MQTT"): take the broker
+down, freeze publishing, replace a topic's payload, or run a `sequence` over the
+published readings.
 
 - `sequence <t1> …` on the server answers with the server's normal JSON for that path
   with **every** `temperature_c` replaced by the next value (for `/devices` that
@@ -210,9 +300,17 @@ Status gains `"role":"sensor"`, `"server":"<host:port or empty>"`,
   implementation of sections 1–4 and the server's rule language from section 6,
   run by the plugin on the host it runs on, advertised over mDNS as
   `tsserver-fake`). `ESP32_FAKE_SERVER=auto` (default) / `on` (always the fake) /
-  `off` (never). Tests do not change between the fake and a real server — but
-  while the app uses a fixed server address (section 1), the fake server is only
-  reached if the app's Settings address points at the plugin host.
+  `off` (never). The fake server also runs an MQTT broker with the topics of
+  section 4a (including `time`) and the `mqtt` directives, and advertises its
+  own port in TXT `mqtt=` (it may not be 1883 on the plugin host). The fake
+  **never serves real time**: all its wall-clock values (`time`,
+  `last_seen_ms`, history `ts_ms`, `{ts_ms}`) come from a mock clock, frozen at
+  2026-01-01T00:00:00Z until a test sets it, and it publishes **no
+  `mt/system/time` until a test sets the clock** (`clock off` stops it again) (`clock …`, fake only; a board
+  keeps SNTP and rejects `clock`). Tests do not
+  change between the fake and a real server; TimeAppDemo finds either one over
+  mDNS. (TemperatureSensor-App only reaches the fake if its Settings address
+  points at the plugin host.)
 - Example (provision the sensor, then mock the server's answer):
 
 ```
