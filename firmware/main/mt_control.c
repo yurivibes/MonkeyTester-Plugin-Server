@@ -1,8 +1,9 @@
 /*
- * mt_control.c — serial test-control protocol (MT control, proto 2), server
+ * mt_control.c — serial test-control protocol (MT control, proto 3), server
  * flavour. Adapted from the Esp32-Sensor firmware; see
  * docs/mt-control.md for the protocol, mt_rules.c for the rule language
- * and http_server.c for how rules are applied to requests.
+ * http_server.c for how rules are applied to requests, and mt_config.c /
+ * netcfg.c for the run-time network settings (`config get|set|reset`).
  *
  * Compiled into every build, but the body only exists with
  * CONFIG_MT_CONTROL=y (on in the flake's `…-test` packages).
@@ -37,6 +38,8 @@
 #include "esp_system.h"
 #include "esp_wifi.h"
 
+#include "mt_config.h"
+#include "netcfg.h"
 #include "server.h"
 #include "server_core.h"
 #include "wifi.h"
@@ -46,9 +49,9 @@
 #endif
 
 #define MT_UART        CONFIG_ESP_CONSOLE_UART_NUM
-#define MT_PROTO       2
+#define MT_PROTO       3
 #define MT_LINE_MAX    256  /* request line limit (without the newline) */
-#define MT_OUT_MAX     512  /* reply line buffer (status with a long SSID) */
+#define MT_OUT_MAX     1024 /* reply line buffer (`config get` with long SSIDs) */
 #define MT_ID_MAX      16
 
 static const char *TAG = "mt";
@@ -128,11 +131,14 @@ static void mt_status_json(char *out, size_t max)
     snprintf(out, max,
              "{\"proto\":%d,\"role\":\"server\",\"device\":\"%s\",\"mac\":\"%s\","
              "\"ip\":\"%s\",\"ssid\":\"%s\",\"rules\":%d,\"sensors\":%d,"
-             "\"time_synced\":%s,\"wifi\":\"%s\"}",
+             "\"time_synced\":%s,\"wifi\":\"%s\",\"ip_mode\":\"%s\","
+             "\"pending_reboot\":%s}",
              MT_PROTO, server_device_name(), server_mac_str(), ip, ssid,
              mt_rule_count(), server_sensor_count(),
              server_time_synced() ? "true" : "false",
-             mt_wifi_off() ? "off" : "on");
+             mt_wifi_off() ? "off" : "on",
+             wifi_static_ip() ? "static" : "dhcp",
+             netcfg_pending_reboot() ? "true" : "false");
 }
 
 /* ─────────────────────────── directives ─────────────────────────── */
@@ -221,6 +227,126 @@ static void mt_cmd_forget(const char *id, const char *args)
     mt_emit(id, "ok", json);
 }
 
+/* Split off the next space/tab-delimited word of *pp (NUL-terminating it
+ * in place); *pp then points past the following whitespace. */
+static char *mt_word(char **pp)
+{
+    char *p = *pp;
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    char *w = p;
+    while (*p && *p != ' ' && *p != '\t') {
+        p++;
+    }
+    if (*p) {
+        *p++ = '\0';
+        while (*p == ' ' || *p == '\t') {
+            p++;
+        }
+    }
+    *pp = p;
+    return w;
+}
+
+/* ─────────────────────────── config ─────────────────────────── */
+
+/* `config get` */
+static void mt_config_get(const char *id)
+{
+    static char eff[MT_CFG_COUNT][MT_CFG_VALUE_MAX + 1]; /* mt task only */
+    mt_cfg_values_t ev, bv;
+    for (int k = 0; k < MT_CFG_COUNT; k++) {
+        netcfg_effective((mt_cfg_key_t)k, eff[k], sizeof(eff[k]));
+        ev.v[k] = eff[k];
+        bv.v[k] = netcfg_build((mt_cfg_key_t)k);
+    }
+    char json[MT_OUT_MAX - 32];
+    if (mt_cfg_get_json(&ev, &bv, netcfg_saved_mask(), netcfg_pending_reboot(),
+                        json, sizeof(json)) == 0) {
+        mt_reply_err(id, "reply too long");
+        return;
+    }
+    mt_emit(id, "ok", json);
+}
+
+/* `config set <key> <value...>`: check, save to NVS (next boot). */
+static void mt_config_set(const char *id, char *args)
+{
+    char *key = NULL, *value = NULL;
+    if (!mt_cfg_split_set(args, &key, &value)) {
+        mt_reply_err(id, "missing key");
+        return;
+    }
+    int k = mt_cfg_key_find(key);
+    if (k < 0) {
+        mt_reply_err(id, "unknown key");
+        return;
+    }
+    const char *err = NULL;
+    if (!mt_cfg_validate((mt_cfg_key_t)k, value, &err)) {
+        mt_reply_err(id, err);
+        return;
+    }
+    if (netcfg_save((mt_cfg_key_t)k, value) != ESP_OK) {
+        mt_reply_err(id, "nvs write failed");
+        return;
+    }
+    char json[96];
+    snprintf(json, sizeof(json), "{\"saved\":\"%s\",\"pending_reboot\":%s}",
+             mt_cfg_key_name((mt_cfg_key_t)k),
+             netcfg_pending_reboot() ? "true" : "false");
+    mt_emit(id, "ok", json);
+}
+
+/* `config reset [<key>]`: drop one saved key or all of them. */
+static void mt_config_reset(const char *id, char *args)
+{
+    char *p = args;
+    char *key = mt_word(&p);
+    if (*p != '\0') {
+        mt_reply_err(id, "unexpected arguments");
+        return;
+    }
+    int k = -1;
+    if (key[0] != '\0') {
+        k = mt_cfg_key_find(key);
+        if (k < 0) {
+            mt_reply_err(id, "unknown key");
+            return;
+        }
+    }
+    if (netcfg_reset(k) != ESP_OK) {
+        mt_reply_err(id, "nvs erase failed");
+        return;
+    }
+    char keys[96];
+    mt_cfg_keys_json(netcfg_saved_mask(), keys, sizeof(keys));
+    char json[160];
+    snprintf(json, sizeof(json), "{\"board\":%s,\"pending_reboot\":%s}", keys,
+             netcfg_pending_reboot() ? "true" : "false");
+    mt_emit(id, "ok", json);
+}
+
+static void mt_cmd_config(const char *id, char *args)
+{
+    char *p = args;
+    const char *sub = mt_word(&p);
+    if (strcmp(sub, "get") == 0) {
+        if (*p != '\0') {
+            mt_reply_err(id, "unexpected arguments");
+            return;
+        }
+        mt_config_get(id);
+    } else if (strcmp(sub, "set") == 0) {
+        mt_config_set(id, p);
+    } else if (strcmp(sub, "reset") == 0) {
+        mt_config_reset(id, p);
+    } else {
+        mt_reply_err(id, "expected config get, set or reset");
+    }
+}
+
 /* Reply, let the UART drain, then restart. */
 static void mt_reboot_after_reply(const char *id)
 {
@@ -230,7 +356,7 @@ static void mt_reboot_after_reply(const char *id)
     esp_restart();
 }
 
-static void mt_dispatch(const char *id, const char *cmd, const char *args)
+static void mt_dispatch(const char *id, const char *cmd, char *args)
 {
     if (strcmp(cmd, "rule") == 0) {
         mt_cmd_rule(id, args);
@@ -238,6 +364,10 @@ static void mt_dispatch(const char *id, const char *cmd, const char *args)
     }
     if (strcmp(cmd, "forget") == 0) {
         mt_cmd_forget(id, args);
+        return;
+    }
+    if (strcmp(cmd, "config") == 0) {
+        mt_cmd_config(id, args);
         return;
     }
     if (args[0] != '\0') {
@@ -249,7 +379,9 @@ static void mt_dispatch(const char *id, const char *cmd, const char *args)
     }
 
     if (strcmp(cmd, "ping") == 0) {
-        mt_emit(id, "ok", "{\"proto\":2}");
+        char json[16];
+        snprintf(json, sizeof(json), "{\"proto\":%d}", MT_PROTO);
+        mt_emit(id, "ok", json);
     } else if (strcmp(cmd, "status") == 0) {
         char json[MT_OUT_MAX - 32];
         mt_status_json(json, sizeof(json));
@@ -260,9 +392,9 @@ static void mt_dispatch(const char *id, const char *cmd, const char *args)
     } else if (strcmp(cmd, "reboot") == 0) {
         mt_reboot_after_reply(id);
     } else if (strcmp(cmd, "factory-reset") == 0) {
-        /* Registry (NVS) + history. The server's Wi-Fi is build-time, so it
-         * is not erased. */
-        if (server_factory_reset() != ESP_OK) {
+        /* Registry (NVS) + history, and the network settings saved on the
+         * board (mtcfg): the board comes back with its build-time values. */
+        if (server_factory_reset() != ESP_OK || netcfg_reset(-1) != ESP_OK) {
             mt_reply_err(id, "nvs erase failed");
             return;
         }
@@ -285,28 +417,6 @@ static bool mt_valid_id(const char *id)
         }
     }
     return true;
-}
-
-/* Split off the next space/tab-delimited word of *pp (NUL-terminating it
- * in place); *pp then points past the following whitespace. */
-static char *mt_word(char **pp)
-{
-    char *p = *pp;
-    while (*p == ' ' || *p == '\t') {
-        p++;
-    }
-    char *w = p;
-    while (*p && *p != ' ' && *p != '\t') {
-        p++;
-    }
-    if (*p) {
-        *p++ = '\0';
-        while (*p == ' ' || *p == '\t') {
-            p++;
-        }
-    }
-    *pp = p;
-    return w;
 }
 
 static void mt_handle_line(char *buf, bool too_long)
@@ -338,6 +448,14 @@ static void mt_task(void *arg)
     size_t len = 0;
     bool too_long = false;
     uint8_t rx[64];
+
+    /* The ready line comes from this task (not app_main's small stack):
+     * the status buffers are ~2 KB. */
+    {
+        char json[MT_OUT_MAX - 32];
+        mt_status_json(json, sizeof(json));
+        mt_emit("-", "ready", json);
+    }
 
     for (;;) {
         int n = uart_read_bytes(MT_UART, rx, sizeof(rx), pdMS_TO_TICKS(100));
@@ -371,16 +489,12 @@ void mt_control_start(void)
             return;
         }
     }
-    if (xTaskCreate(&mt_task, "mt_control", 6144, NULL, 5, NULL) != pdPASS) {
+    if (xTaskCreate(&mt_task, "mt_control", 8192, NULL, 5, NULL) != pdPASS) {
         ESP_LOGE(TAG, "failed to start mt_control task");
         return;
     }
     ESP_LOGI(TAG, "MT control (proto %d, role server) listening on UART%d",
              MT_PROTO, MT_UART);
-
-    char json[MT_OUT_MAX - 32];
-    mt_status_json(json, sizeof(json));
-    mt_emit("-", "ready", json);
 }
 
 #endif /* CONFIG_MT_CONTROL */

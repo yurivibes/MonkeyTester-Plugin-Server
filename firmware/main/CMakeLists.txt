@@ -1,6 +1,6 @@
 idf_component_register(
     SRCS "main.c" "server.c" "server_core.c" "server_mdns.c" "http_server.c"
-         "wifi.c" "mt_control.c" "mt_rules.c"
+         "wifi.c" "netcfg.c" "mt_control.c" "mt_rules.c" "mt_config.c"
     INCLUDE_DIRS "."
     REQUIRES
         esp_http_server
