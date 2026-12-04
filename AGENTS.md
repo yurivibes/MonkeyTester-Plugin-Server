@@ -2,11 +2,13 @@
 
 ## Purpose
 The `ESP32-SERVER` device plugin for MonkeyTester: owns the `role: hub`
-("server") ESP32 boards on its host, flashes prebuilt firmware, drives them
-over the MT control serial protocol, and runs the fake software server (:8092,
-mDNS `tshub-fake`) while no hub board is attached. The server FIRMWARE is
-product code in its own repo, not here. The sibling ESP32-SENSOR plugin
-owns the sensor boards. See README.md.
+("server") ESP32 boards on its host, builds and flashes their firmware, drives
+them over the MT control serial protocol (including their run-time network
+config), and runs the fake software server (:8092, mDNS `tshub-fake`) while no
+hub board is attached. The server FIRMWARE lives in this repo too, in
+`firmware/` (ESP-IDF, C, its own Nix subflake, docs and host tests; see
+`firmware/README.md`). The sibling ESP32-SENSOR plugin owns the sensor boards.
+See README.md.
 
 ## Setup (do this first)
 Install the dependencies with the steps in README.md → **Install** before running or testing
@@ -17,7 +19,10 @@ anything; that section is the single source for them. In short:
 - **No Nix:** Python 3.10+, then a `.venv` with `pip install pyserial esptool zeroconf`
   (README.md → Install → Without Nix).
 - On Linux, opening real boards needs the `dialout` group; the tests don't (they use
-  `tests/fake_board.py` and `tests/fake_esptool.py`).
+  `tests/fake_board.py`, `tests/fake_esptool.py` and `tests/fake_nix.py`).
+- Firmware work needs Nix (Linux): `bash firmware/test/host/run.sh` for the pure-C
+  host tests, `nix build ./firmware#<variant>` for the images. The plugin itself
+  needs the host's `nix` only at run time, for `flash` without `firmware_dir`.
 - Don't start the plugin on this host to try a change while the live
   `monkeytester-esp32-server` service runs: it holds the boards' serial ports. The tests need no hardware.
 - A new dependency goes into README.md → Install and `flake.nix` in the same PR. If a step in
@@ -28,10 +33,26 @@ anything; that section is the single source for them. In short:
   `PLUGIN_API.md` from the MonkeyTester repo. Don't add or change endpoints,
   job states or fields here without changing that document first (and bumping
   `contract_version` for breaking changes).
-- **The device protocol is owned by the firmware.** Board commands and the rule
-  language follow `docs/server-protocol.md` and `docs/mt-control.md` in the server firmware.
-  For boards, `expect` relays rule lines without interpreting them; don't add
-  parsing or validation of board rules in the plugin.
+- **The device protocol is owned by the firmware.** Board commands, the rule
+  language and the run-time config follow `firmware/docs/server-protocol.md` and
+  `firmware/docs/mt-control.md`. Change the doc first, then the firmware, then the
+  plugin and `tests/fake_board.py` (the fake firmware must stay in step with the
+  real one; bump the MT `proto` for new commands). For boards, `expect` relays
+  rule lines without interpreting them; don't add parsing or validation of board
+  rules in the plugin. The one exception is the network settings: the plugin
+  checks them with `device_config.py`, which must match `firmware/main/mt_config.c`.
+- **Firmware changes:** keep pure logic (parsers, validators, JSON) in ESP-IDF-free
+  C files with host tests in `firmware/test/host` (`run.sh`). Build EVERY variant
+  and judge each by nix's exit status, not a grep:
+  `for v in firmware-c3-release-test firmware-c3-release firmware-esp32-release-test firmware-esp32-release; do if out=$(nix build ./firmware#$v --no-link --print-out-paths 2>&1); then echo ok $v; else echo FAIL $v; echo "$out"|tail -20; fi; done`.
+  Release builds (no `CONFIG_MT_CONTROL`) must not contain test commands, and
+  must build without warnings (`nix log <out> | tr '\r' '\n' | grep warning:`).
+  nix only sees git-tracked files: `git add` new files before building. The
+  subflake's source root is `firmware/` itself (`cleanSource ./.`).
+- **The Wi-Fi password is write-only.** Never return it over HTTP or serial, in a
+  job's `params` (actions list it in `Action.secret`, shown as `***`), in job logs
+  (`Board.request(..., log_as=...)`) or in test output. `build_defaults.json` in
+  the state dir is the only place the plugin keeps it (mode 0600).
 - **Sensor boards are never ours.** A node that answers `status` with `role: sensor`
   (or never answers MT control — that counts as a sensor) is probed, dropped and
   its console lock released so ESP32-SENSOR adopts it. Hub actions (`forget`)
@@ -53,6 +74,12 @@ anything; that section is the single source for them. In short:
   esptool, plus zeroconf for the fake server's mDNS (imported lazily; tests mock it).
 - **No test logic.** The plugin doesn't know about apps or vision models; it only
   makes boards do things and reports whether they did.
+- **Hardware checks** need the live `monkeytester-esp32-server` service stopped
+  (it holds the ports) and no MonkeyTester run active; run the worktree plugin on
+  a scratch port (`PLUGIN_PORT=18093 ESP32_FAKE_HUB=off ESP32_STATE_DIR=<scratch>`),
+  leave the hub board on a `release-test` build at its usual address with
+  working Wi-Fi, delete the scratch state dir (it holds the password) and start
+  the service again (`curl :8093/health`).
 - Keep ACTIONS.md in step with `_build_actions()`.
 - **`GET /docs` renders README.md** through `docs_page.py`, a renderer copied
   verbatim into every MonkeyTester plugin: don't edit the copy here (report a
@@ -75,8 +102,12 @@ anything; that section is the single source for them. In short:
 
 ## Tests
 `nix run .#tests` (or `python3 -m unittest discover -s tests` with pyserial
-installed). They use `tests/fake_board.py` and `tests/fake_esptool.py`; the
-fakes cover both transports (`FakeSerial` carries a port kind, a CDC-ACM one
+installed), and `bash firmware/test/host/run.sh` for the firmware's host tests.
+They use `tests/fake_board.py` (fake firmware: MT control proto 3 on the hub,
+with `config get|set|reset` over an in-memory NVS), `tests/fake_esptool.py` and
+`tests/fake_nix.py` (`ESP32_NIX`: stands in for `nix build` of the bundled
+firmware); harnesses pass a temp `state_dir`, so `~/.local/state` is never
+touched. The fakes cover both transports (`FakeSerial` carries a port kind, a CDC-ACM one
 raises on DTR/RTS like pyserial; `UsjNodes` moves the fake `/dev/ttyACM*` index
 after every fake-esptool run). Test harnesses pin `lock_dir=""`/`role_cache=""`
 by default so the shared /tmp files are never touched; the ownership tests use
