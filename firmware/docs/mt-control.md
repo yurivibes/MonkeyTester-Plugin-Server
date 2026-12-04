@@ -1,4 +1,4 @@
-# MT control protocol (proto 2) — server
+# MT control protocol (proto 3) — server
 
 Test builds of the server (`CONFIG_MT_CONTROL=y`, on in every `…-test` flake
 package) let a test harness — the
@@ -12,7 +12,8 @@ of this code.
 This is the same protocol as the Esp32-Sensor firmware's
 `docs/mt-control.md` (framing, `ping`, `status`, `rule`, `clear`, `reboot`,
 `factory-reset`), with the server's role, API paths and commands
-([server-protocol.md](server-protocol.md) section 6).
+([server-protocol.md](server-protocol.md) section 6). Proto 3 adds the server's
+run-time network settings (`config`, below).
 
 ## Framing
 
@@ -34,12 +35,15 @@ This is the same protocol as the Esp32-Sensor firmware's
 
 | Command | Effect | `ok` payload |
 |---|---|---|
-| `ping` | — | `{"proto":2}` |
+| `ping` | — | `{"proto":3}` |
 | `status` | — | status object |
 | `rule <rule-line>` | Apply one change (grammar below). Changes accumulate: a rule for the same method and path replaces the earlier one, `-> normal` removes it, everything else stays as it was | `{"rules":<count>}` |
 | `clear` | Drop every rule and directive: the server behaves normally again | `{"rules":0}` |
 | `reboot` | Reply, then reboot (rules are lost; the registry survives, history does not) | `{"rebooting":true}` |
-| `factory-reset` | Erase the sensor registry (NVS) and all history, reply, then reboot. The server's Wi-Fi is set at build time, so it is **not** erased | `{"rebooting":true}` |
+| `factory-reset` | Erase the sensor registry (NVS), all history and the network settings saved with `config set` (NVS namespace `mtcfg`), reply, then reboot: the server comes back with the values it was flashed with | `{"rebooting":true}` |
+| `config get` | Read the network settings (below) | `{"config":{…},"build":{…},"board":[…],"password_set":true,"pending_reboot":false}` |
+| `config set <key> <value…>` | Check the value and save it on the board (NVS); it takes effect at the next reboot | `{"saved":"<key>","pending_reboot":true}` |
+| `config reset [<key>]` | Drop one saved key, or every saved key (back to the flashed values); takes effect at the next reboot | `{"board":[…keys still saved…],"pending_reboot":true}` |
 | `forget <mac>` | Like `DELETE /devices/<mac>`: drop the sensor's registry entry (NVS) and history. A sensor that is still running re-registers on its next report. `err {"error":"unknown device"}` if not known, `bad mac` if malformed | `{"ok":true,"sensors":<count>}` |
 
 Rules live in RAM: a reboot clears them. Unknown commands (including the
@@ -49,14 +53,72 @@ message saying what is wrong.
 ## Status object
 
 ```json
-{"proto":2,"role":"server","device":"tsserver-1a2b3c","mac":"aa:bb:cc:1a:2b:3c",
+{"proto":3,"role":"server","device":"tsserver-1a2b3c","mac":"aa:bb:cc:1a:2b:3c",
  "ip":"192.168.125.20","ssid":"MyNet","rules":0,"sensors":2,
- "time_synced":true,"wifi":"on"}
+ "time_synced":true,"wifi":"on","ip_mode":"static","pending_reboot":false}
 ```
 
-One line. `ip` is `""` without a lease. `sensors` is the number of sensors in
-the registry, `time_synced` whether SNTP has set the clock, `wifi` the
-`wifi on|off` directive.
+One line. `ip` is `""` without a lease. `ssid` is the network the station uses
+since boot. `sensors` is the number of sensors in the registry, `time_synced`
+whether SNTP has set the clock, `wifi` the `wifi on|off` directive, `ip_mode`
+how the station got its address since boot (`static`, or `dhcp`: `ip` is `dhcp`,
+or the static settings did not parse), `pending_reboot` whether the saved
+settings differ from the ones in use (a `config set`/`config reset` since boot
+that a reboot will apply).
+
+## Run-time config
+
+The server's network settings. Each has a **build-time** value (Kconfig, filled
+by the flake from the `SERVER_*` variables: the board's defaults) and may have a
+value **saved on the board** (NVS namespace `mtcfg`, one string per key, named
+like the key). The effective value is the saved one if set, else the build-time
+one. The station reads the effective values **once, at boot**: `config set` and
+`config reset` take effect at the next reboot (`reboot`), there is no hot
+reconfiguration.
+
+| Key | Value | Build-time (flake env) |
+|---|---|---|
+| `wifi_ssid` | 0-32 bytes (empty: join no network) | `SERVER_WIFI_SSID` |
+| `wifi_password` | empty (open network) or 8-64 bytes; **write-only** | `SERVER_WIFI_PASSWORD` |
+| `ip` | dotted quad, or `dhcp` (then `netmask`/`gateway`/`dns` are unused) | `SERVER_STATIC_IP` |
+| `netmask` | dotted quad with contiguous one bits, not `0.0.0.0` | `SERVER_STATIC_NETMASK` |
+| `gateway` | dotted quad | `SERVER_STATIC_GATEWAY` |
+| `dns` | dotted quad, or empty (= the gateway) | `SERVER_STATIC_DNS` |
+
+A dotted quad is four decimal numbers 0-255 without leading zeros
+(`192.168.125.20`). Build-time defaults: no Wi-Fi, `192.168.125.20`,
+`255.255.255.0`, gateway `192.168.125.1`, DNS `192.168.125.9`.
+
+- `config set <key> <value…>`: one key per request. The value is everything
+  after the single space that follows the key, verbatim, so it may contain (and
+  start with) spaces; `config set dns` (nothing after the key) sets an empty
+  value. The request line is still capped at 256 bytes.
+- `config get`:
+
+  ```json
+  {"config":{"wifi_ssid":"MyNet","ip":"192.168.125.30","netmask":"255.255.255.0",
+             "gateway":"192.168.125.1","dns":"192.168.125.9"},
+   "build":{"wifi_ssid":"MyNet","ip":"192.168.125.20","netmask":"255.255.255.0",
+            "gateway":"192.168.125.1","dns":"192.168.125.9"},
+   "board":["ip"],"password_set":true,"pending_reboot":true}
+  ```
+
+  `config` is the effective values (what the next boot uses), `build` the
+  flashed ones, `board` the keys saved on the board (in key order),
+  `password_set` whether the effective password is not empty. The password is
+  never sent back. `ip` reads `dhcp` for DHCP, also when the build-time static
+  address is empty.
+- `pending_reboot` (in every reply and in `status`) is true while any effective
+  value differs from the one in use since boot; setting a key to the value it
+  already has leaves it false.
+- Errors (`err {"error":"…"}`): `unknown key`, `missing key`, `bad ip`,
+  `bad netmask`, `bad gateway`, `bad dns`, `ssid too long` (over 32 bytes),
+  `password too short` (1-7 bytes), `password too long` (over 64 bytes),
+  `expected config get, set or reset`, `unexpected arguments`,
+  `nvs write failed` / `nvs erase failed`.
+- `factory-reset` erases every saved key.
+- Release builds (no `MT_CONTROL`) have no `config` command and use the
+  build-time values only (a value a test build saved in NVS is ignored).
 
 ## Rule language
 

@@ -1,13 +1,17 @@
 /*
  * wifi.c — the server's station (adapted from the Esp32-Sensor
- * firmware's wifi.c, without provisioning). The network is fixed at build
- * time (CONFIG_WIFI_SSID / CONFIG_WIFI_PASSWORD) and kept in RAM only, so
- * nothing stale in NVS can override it. A 1 Hz watchdog keeps the station
- * associated and restarts DHCP when an association gets no lease. Power
- * save is off: the server is a server.
+ * firmware's wifi.c, without provisioning). The network and addressing
+ * come from netcfg.c, read once at boot: the build-time values
+ * (CONFIG_WIFI_SSID / CONFIG_WIFI_PASSWORD / CONFIG_WIFI_STATIC_*), or in
+ * test builds the values saved on the board with MT `config set` (NVS
+ * namespace mtcfg). Changes take effect at the next reboot. The Wi-Fi
+ * driver's own NVS storage is off (RAM only), so nothing stale there can
+ * override them. A 1 Hz watchdog keeps the station associated and restarts
+ * DHCP when an association gets no lease. Power save is off: the server is
+ * a server.
  *
- * Addressing: a fixed IPv4 address (CONFIG_WIFI_STATIC_IP, default
- * 192.168.125.20, with netmask/gateway/DNS) unless that option is empty,
+ * Addressing: a fixed IPv4 address (`ip`, default 192.168.125.20, with
+ * netmask/gateway/DNS) unless `ip` is "dhcp" (CONFIG_WIFI_STATIC_IP empty),
  * in which case the station uses DHCP.
  */
 
@@ -28,6 +32,7 @@
 #include "esp_wifi.h"
 
 #include "mt_control.h"
+#include "netcfg.h"
 
 static const char *TAG = "wifi";
 
@@ -55,7 +60,7 @@ void wifi_get_sta_ip(char *dst, int max)
 
 const char *wifi_ssid(void)
 {
-    return CONFIG_WIFI_SSID;
+    return netcfg_boot(MT_CFG_WIFI_SSID);
 }
 
 static void apply_static_dns(void);
@@ -71,8 +76,8 @@ static void event_handler(void *arg, esp_event_base_t base, int32_t id,
                           void *data)
 {
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
-        if (!mt_wifi_off() && CONFIG_WIFI_SSID[0] != '\0') {
-            ESP_LOGI(TAG, "STA started, connecting to \"%s\"...", CONFIG_WIFI_SSID);
+        if (!mt_wifi_off() && wifi_ssid()[0] != '\0') {
+            ESP_LOGI(TAG, "STA started, connecting to \"%s\"...", wifi_ssid());
             esp_wifi_connect();
         }
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_CONNECTED) {
@@ -106,7 +111,7 @@ static void wifi_task(void *arg)
 {
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(1000));
-        if (mt_wifi_off() || CONFIG_WIFI_SSID[0] == '\0') {
+        if (mt_wifi_off() || wifi_ssid()[0] == '\0') {
             /* MT `wifi off`: stay down (mt_control disconnected). */
         } else if (!s_sta_connected) {
             esp_wifi_connect();
@@ -122,7 +127,7 @@ static void wifi_task(void *arg)
     }
 }
 
-/* Static addressing (CONFIG_WIFI_STATIC_IP non-empty), parsed once. */
+/* Static addressing (`ip` not "dhcp"), parsed once. */
 static bool                 s_static      = false;
 static esp_netif_dns_info_t s_static_dns  = { 0 };
 static esp_netif_t         *s_sta_netif   = NULL;
@@ -153,19 +158,20 @@ static void apply_static_dns(void)
  * error leaves DHCP on. */
 static void configure_static_ip(esp_netif_t *sta)
 {
-    const char *dns = CONFIG_WIFI_STATIC_DNS[0] != '\0'
-                          ? CONFIG_WIFI_STATIC_DNS
-                          : CONFIG_WIFI_STATIC_GATEWAY;
+    const char *addr = netcfg_boot(MT_CFG_IP);
+    const char *mask = netcfg_boot(MT_CFG_NETMASK);
+    const char *gw = netcfg_boot(MT_CFG_GATEWAY);
+    const char *dns = netcfg_boot(MT_CFG_DNS)[0] != '\0' ? netcfg_boot(MT_CFG_DNS) : gw;
     esp_netif_ip_info_t ip = { 0 };
     esp_ip4_addr_t dns_ip;
 
-    if (CONFIG_WIFI_STATIC_IP[0] == '\0') {
+    if (addr[0] == '\0' || strcmp(addr, MT_CFG_DHCP) == 0) {
         ESP_LOGI(TAG, "addressing: DHCP");
         return;
     }
-    if (!parse_ip4("ip", CONFIG_WIFI_STATIC_IP, &ip.ip) ||
-        !parse_ip4("netmask", CONFIG_WIFI_STATIC_NETMASK, &ip.netmask) ||
-        !parse_ip4("gateway", CONFIG_WIFI_STATIC_GATEWAY, &ip.gw) ||
+    if (!parse_ip4("ip", addr, &ip.ip) ||
+        !parse_ip4("netmask", mask, &ip.netmask) ||
+        !parse_ip4("gateway", gw, &ip.gw) ||
         !parse_ip4("dns", dns, &dns_ip)) {
         ESP_LOGE(TAG, "addressing: falling back to DHCP");
         return;
@@ -194,6 +200,11 @@ static void configure_static_ip(esp_netif_t *sta)
              IP2STR(&dns_ip));
 }
 
+bool wifi_static_ip(void)
+{
+    return s_static;
+}
+
 void wifi_start(const char *hostname)
 {
     esp_netif_t *sta = esp_netif_create_default_wifi_sta();
@@ -207,11 +218,14 @@ void wifi_start(const char *hostname)
     esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &event_handler, NULL);
     esp_event_handler_register(IP_EVENT, ESP_EVENT_ANY_ID, &event_handler, NULL);
 
+    const char *ssid = wifi_ssid();
+    const char *password = netcfg_boot(MT_CFG_WIFI_PASSWORD);
     wifi_config_t cfg = { 0 };
-    strncpy((char *)cfg.sta.ssid, CONFIG_WIFI_SSID, sizeof(cfg.sta.ssid));
-    strncpy((char *)cfg.sta.password, CONFIG_WIFI_PASSWORD,
-            sizeof(cfg.sta.password));
-    if (CONFIG_WIFI_PASSWORD[0] != '\0') {
+    /* Fixed-size fields: a 32-byte SSID / 64-byte password fill them
+     * without a NUL, which is what the driver expects. */
+    memcpy(cfg.sta.ssid, ssid, strnlen(ssid, sizeof(cfg.sta.ssid)));
+    memcpy(cfg.sta.password, password, strnlen(password, sizeof(cfg.sta.password)));
+    if (password[0] != '\0') {
         /* Minimum, not a preference: WPA2/WPA3 are still used when the AP
          * offers them. With the threshold left at OPEN the driver treats a
          * password as "WPA2 or better", so WPA-PSK-only routers fail with
@@ -226,9 +240,10 @@ void wifi_start(const char *hostname)
     ESP_ERROR_CHECK(esp_wifi_start());
     esp_wifi_set_ps(WIFI_PS_NONE);
 
-    if (CONFIG_WIFI_SSID[0] == '\0') {
-        ESP_LOGE(TAG, "no Wi-Fi network configured (CONFIG_WIFI_SSID is "
-                      "empty); rebuild with SERVER_WIFI_SSID set");
+    if (ssid[0] == '\0') {
+        ESP_LOGE(TAG, "no Wi-Fi network configured (wifi_ssid is empty); "
+                      "rebuild with SERVER_WIFI_SSID set, or MT `config set "
+                      "wifi_ssid` on a test build");
     }
     xTaskCreate(&wifi_task, "wifi_task", 3072, NULL, 5, NULL);
 }

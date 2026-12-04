@@ -13,7 +13,8 @@
  *     server_core.c)
  *   - HTTP API: POST /report, GET /info.json, GET /devices,
  *     GET /devices/<mac>[/history], DELETE /devices/<mac> (http_server.c)
- *   - Wi-Fi: station on the build-time network (wifi.c)
+ *   - Wi-Fi: station on the build-time network, or in test builds the
+ *     settings saved on the board with MT `config set` (wifi.c, netcfg.c)
  *   - Test builds (MT_CONTROL): `@mt` serial test control, role "server"
  *     (mt_control.c, mt_rules.c, docs/mt-control.md)
  *
@@ -23,6 +24,8 @@
  *   http_server.c  HTTP API + MT rule gate
  *   server_mdns.c     DNS-SD advertisement
  *   wifi.c         station + re-association watchdog
+ *   netcfg.c       network settings: build-time values + NVS overrides
+ *   mt_config.c    config key checks + `config get` JSON (host unit-tested)
  *   mt_control.c   serial test control (MT_CONTROL builds only)
  *   mt_rules.c     MT rule language (host unit-tested)
  */
@@ -39,6 +42,7 @@
 #include "server.h"
 #include "server_mdns.h"
 #include "mt_control.h"
+#include "netcfg.h"
 #include "wifi.h"
 
 static const char *TAG = "tsserver";
@@ -62,6 +66,7 @@ void app_main(void)
              server_fw_version(), server_device_name(), server_mac_str());
 
     wifi_init_state();
+    netcfg_init();
     server_init();
     http_server_start();
     wifi_start(server_device_name());

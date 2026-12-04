@@ -14,6 +14,10 @@
         python = pkgs.python3.withPackages (ps: [ ps.pyserial ps.zeroconf ]);
         src = pkgs.lib.cleanSource ./.;
 
+        # `flash` without firmware_dir builds the bundled firmware/ with the
+        # HOST's nix (not bundled here: it must match the host's daemon/store).
+        # It is looked up at run time on PATH, then in the standard install
+        # locations, or via ESP32_NIX (README.md, Install).
         plugin = pkgs.writeShellApplication {
           name = "monkeytester-esp32-server";
           runtimeInputs = [ python pkgs.esptool ];

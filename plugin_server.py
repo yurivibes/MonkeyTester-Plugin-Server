@@ -132,6 +132,9 @@ class Action:
     params: dict = field(default_factory=dict)  # name -> Param
     default_timeout_ms: int = 30_000
     needs_device: bool = True
+    # Params whose values never leave the plugin: a job's `params` (GET /jobs,
+    # job events) shows them as "***".
+    secret: tuple = ()
 
     def to_json(self):
         return {
@@ -311,13 +314,16 @@ class Job:
     log: deque = field(default_factory=lambda: deque(maxlen=JOB_LOG_LINES))
     ctx: JobContext | None = None
     created_monotonic: float = field(default_factory=time.monotonic)
+    secret: tuple = ()
 
     def to_json(self):
+        params = {k: ("***" if k in self.secret and v is not None else v)
+                  for k, v in self.params.items()}
         return {
             "id": self.id,
             "device": self.device,
             "action": self.action,
-            "params": self.params,
+            "params": params,
             "state": self.state,
             "started_ms": self.started_ms,
             "finished_ms": self.finished_ms,
@@ -390,7 +396,8 @@ class JobManager:
             device_id, device_obj = self.plugin.resolve_device(body.get("device"))
 
         job = Job(id="j-" + uuid.uuid4().hex[:12], device=device_id, device_obj=device_obj,
-                  action=name, params=params, timeout_ms=timeout_ms)
+                  action=name, params=params, timeout_ms=timeout_ms,
+                  secret=tuple(action.secret))
         with self._cond:
             self._prune()
             if device_id is not None:
@@ -613,6 +620,14 @@ class Plugin:
         except ValueError as e:
             raise HttpError(400, "bad_request", str(e)) from None
 
+    # Optional GET/POST /config (a plugin-specific settings document). A plugin
+    # without one answers 404 like any unknown route.
+    def config_get(self) -> dict:
+        raise HttpError(404, "not_found", "no route for /config")
+
+    def config_post(self, body) -> dict:
+        raise HttpError(404, "not_found", "no route for /config")
+
 
 # ───────────────────────────── HTTP ─────────────────────────────
 
@@ -750,6 +765,8 @@ def make_handler(plugin: Plugin, jobs: JobManager, token: str | None):
             if method == "GET" and parts == ["actions"]:
                 return self._send(200, {"actions": [a.to_json()
                                                     for a in plugin.actions().values()]})
+            if parts == ["config"] and method in ("GET", "POST"):
+                return self._config(method)
             if method == "POST" and parts == ["jobs"]:
                 body = self._json_body()
                 job = jobs.start(body)
@@ -773,6 +790,21 @@ def make_handler(plugin: Plugin, jobs: JobManager, token: str | None):
                 ref, path = plugin.uploads.store_zip(self._body(MAX_UPLOAD_BYTES))
                 return self._send(201, {"upload": ref, "path": path})
             raise HttpError(404, "not_found", f"no route for {method} {self.path}")
+
+        def _config(self, method):
+            # /config errors say {"error": <code>, "message": <why>} (plus the
+            # usual "code"): docs/firmware-config.md.
+            try:
+                if method == "GET":
+                    body = plugin.config_get()
+                else:
+                    body = plugin.config_post(self._json_body())
+            except HttpError as e:
+                if not self._body_done:
+                    self.close_connection = True
+                return self._send(e.status, {"error": e.code, "code": e.code,
+                                             "message": str(e)})
+            return self._send(200, body)
 
         def _docs(self):
             # Authenticated like every route but /health (see _dispatch).

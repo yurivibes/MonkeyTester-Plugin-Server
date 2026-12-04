@@ -175,12 +175,16 @@ epoch time in ms (0 until SNTP sync). Directives: only `wifi on|off` (no
   report is stored as if it carried that `temperature_c` (and `ok` true), and the
   sensor gets the normal answer. Paths without `temperature_c` answer normally.
 - Extra server commands:
-  - `factory-reset`: erase the registry (NVS) and history, then reboot (the
-    server's Wi-Fi is set at build time, so it is not erased).
+  - `factory-reset`: erase the registry (NVS), history and the network
+    settings saved with `config set`, then reboot (back to the flashed values).
+  - `config get|set|reset` (proto 3): the server's run-time network settings
+    (Wi-Fi, static address or DHCP), saved on the board and applied at the next
+    reboot. See [mt-control.md](mt-control.md), "Run-time config".
   - `forget <mac>`: like `DELETE /devices/<mac>`; `ok {"ok":true,"sensors":<n>}`,
     `err {"error":"unknown device"}`.
-- Status object: `{"proto":2,"role":"server","device":"tsserver-…","mac":"…","ip":"…",
-  "ssid":"…","rules":0,"sensors":2,"time_synced":true,"wifi":"on"}`.
+- Status object: `{"proto":3,"role":"server","device":"tsserver-…","mac":"…","ip":"…",
+  "ssid":"…","rules":0,"sensors":2,"time_synced":true,"wifi":"on","ip_mode":"static",
+  "pending_reboot":false}`.
 
 ### Sensor (`role: sensor`)
 

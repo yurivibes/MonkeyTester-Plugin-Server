@@ -1,11 +1,12 @@
 /*
- * mt_control.h — serial test-control protocol (MT control, proto 2), server
+ * mt_control.h — serial test-control protocol (MT control, proto 3), server
  * flavour (role "server"; docs/mt-control.md).
  *
  * Test builds (CONFIG_MT_CONTROL=y) accept `@mt <id> <cmd> [args]` lines on
  * the console UART so a test harness (the MonkeyTester-Esp32 plugin) can
  * load HTTP response rules for the server's API, turn the station off, forget
- * sensors or factory-reset the registry. Rules are RAM only. Without
+ * sensors, factory-reset the registry, or change the network settings saved on
+ * the board (`config get|set|reset`, NVS mtcfg). Rules are RAM only. Without
  * CONFIG_MT_CONTROL the hooks below are static inline no-ops.
  */
 #ifndef MT_CONTROL_H_
