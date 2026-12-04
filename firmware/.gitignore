@@ -1,0 +1,22 @@
+# ESP-IDF build artifacts
+build/
+sdkconfig
+sdkconfig.old
+*.bin
+*.elf
+*.map
+flash_args
+flasher_args.json
+managed_components/
+dependencies.lock
+
+# A local esp-protocols/components/mdns checkout (the flake vendors it)
+components/mdns/
+
+# Nix
+result
+result-*
+
+# Host tests
+test/host/test_server_core
+test/host/test_mt_rules

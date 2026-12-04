@@ -1,0 +1,19 @@
+# Esp32-Server defaults. The target (esp32 / esp32c3) is set by
+# the flake (`idf.py set-target`). Wi-Fi: main/Kconfig.projbuild.
+
+# 4 MB flash, 1.5 MB factory app partition (NVS at 0x9000, 24 KB: the
+# sensor registry lives there).
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=y
+
+# No Bluetooth on the server.
+# CONFIG_BT_ENABLED is not set
+
+# Up to 16 sensors + the app hit the HTTP server; httpd needs
+# max_open_sockets (7) + 3 internal sockets.
+CONFIG_LWIP_MAX_SOCKETS=16
+
+# mDNS: answer on the station interface only.
+CONFIG_MDNS_PREDEF_NETIF_STA=y
+# CONFIG_MDNS_PREDEF_NETIF_AP is not set
+# CONFIG_MDNS_PREDEF_NETIF_ETH is not set

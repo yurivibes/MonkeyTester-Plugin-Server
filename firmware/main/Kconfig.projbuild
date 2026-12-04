@@ -1,0 +1,84 @@
+menu "Server: Wi-Fi (home network)"
+
+    config WIFI_SSID
+        string "SSID of the network the server joins"
+        default ""
+        help
+            The server has no provisioning (v1): the network is fixed at
+            build time. The flake fills it from the SERVER_WIFI_SSID
+            environment variable (`nix build --impure`, see README.md).
+            Empty = the server does not try to connect.
+
+    config WIFI_PASSWORD
+        string "Wi-Fi password"
+        default ""
+        help
+            WPA2-PSK password (flake: SERVER_WIFI_PASSWORD). Empty for an
+            open network.
+
+    config WIFI_STATIC_IP
+        string "Static IPv4 address (empty = DHCP)"
+        default "192.168.125.20"
+        help
+            The server's fixed station address, so the app and sensors can
+            reach it at a known IP. DHCP is not used when this is set
+            (flake: SERVER_STATIC_IP; SERVER_STATIC_IP=dhcp builds a DHCP
+            server). An address that does not parse falls back to DHCP.
+            Keep it outside the router's DHCP pool.
+
+    config WIFI_STATIC_NETMASK
+        string "Static netmask"
+        default "255.255.255.0"
+        help
+            Flake: SERVER_STATIC_NETMASK.
+
+    config WIFI_STATIC_GATEWAY
+        string "Static gateway"
+        default "192.168.125.1"
+        help
+            Default route (needed for SNTP). Flake: SERVER_STATIC_GATEWAY.
+
+    config WIFI_STATIC_DNS
+        string "Static DNS server"
+        default "192.168.125.9"
+        help
+            Resolver used with a static address (SNTP resolves
+            SERVER_SNTP_SERVER through it). Empty = use the gateway.
+            Flake: SERVER_STATIC_DNS.
+
+endmenu
+
+menu "Server"
+
+    config HTTP_PORT
+        int "HTTP port"
+        default 80
+        range 1 65535
+        help
+            Port of the server's API, advertised in the _tsserver._tcp mDNS
+            record. docs/server-protocol.md fixes it at 80.
+
+    config SERVER_SNTP_SERVER
+        string "SNTP server"
+        default "pool.ntp.org"
+        help
+            Time source for the *_ms (Unix epoch) fields. Until the first
+            sync they are 0 and time_synced is false.
+
+endmenu
+
+menu "Test control"
+
+    config MT_CONTROL
+        bool "MT control: serial test-control commands"
+        default n
+        help
+            Accept "@mt <id> <command> [args]" lines on the console UART so
+            a test harness (the MonkeyTester-Esp32 plugin) can load HTTP
+            response rules for the server's API (status/body, delay, hang,
+            sequence), turn the station off, forget sensors and
+            factory-reset the registry. Rules are RAM only. On in every
+            "-test" flake package; never in production firmware.
+            Protocol: docs/mt-control.md.
+
+endmenu
