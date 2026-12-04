@@ -1,0 +1,386 @@
+/*
+ * mt_control.c — serial test-control protocol (MT control, proto 2), server
+ * flavour. Adapted from the Esp32-Sensor firmware; see
+ * docs/mt-control.md for the protocol, mt_rules.c for the rule language
+ * and http_server.c for how rules are applied to requests.
+ *
+ * Compiled into every build, but the body only exists with
+ * CONFIG_MT_CONTROL=y (on in the flake's `…-test` packages).
+ *
+ * A FreeRTOS task reads the console UART line by line. Lines starting
+ * with "@mt " are requests:
+ *
+ *   @mt <id> <command> [args...]
+ *
+ * and get exactly one reply line, `@mt <id> ok <json>` or
+ * `@mt <id> err {"error":"..."}`. Each output line is written with a
+ * single fputs() under the stdout lock and then flushed, so it can never
+ * be interleaved with an ESP_LOG line.
+ */
+
+#include "mt_control.h"
+
+#if CONFIG_MT_CONTROL
+
+#include <ctype.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "driver/uart.h"
+#include "esp_err.h"
+#include "esp_log.h"
+#include "esp_system.h"
+#include "esp_wifi.h"
+
+#include "server.h"
+#include "server_core.h"
+#include "wifi.h"
+
+#if !CONFIG_ESP_CONSOLE_UART
+#error "MT_CONTROL needs the console on a UART (ESP_CONSOLE_UART_DEFAULT/CUSTOM)"
+#endif
+
+#define MT_UART        CONFIG_ESP_CONSOLE_UART_NUM
+#define MT_PROTO       2
+#define MT_LINE_MAX    256  /* request line limit (without the newline) */
+#define MT_OUT_MAX     512  /* reply line buffer (status with a long SSID) */
+#define MT_ID_MAX      16
+
+static const char *TAG = "mt";
+
+/* ─────────────────────────── state ─────────────────────────── */
+
+static mt_rules_t   s_rules;
+static bool         s_wifi_off;
+static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
+
+bool mt_http_rule(mt_method_t method, const char *uri, mt_rule_t *out)
+{
+    taskENTER_CRITICAL(&s_mux);
+    bool found = mt_rules_take(&s_rules, method, uri, out);
+    taskEXIT_CRITICAL(&s_mux);
+    return found;
+}
+
+bool mt_wifi_off(void)
+{
+    taskENTER_CRITICAL(&s_mux);
+    bool v = s_wifi_off;
+    taskEXIT_CRITICAL(&s_mux);
+    return v;
+}
+
+static int mt_rule_count(void)
+{
+    taskENTER_CRITICAL(&s_mux);
+    int n = s_rules.n;
+    taskEXIT_CRITICAL(&s_mux);
+    return n;
+}
+
+/* ─────────────────────────── output ─────────────────────────── */
+
+static void mt_emit(const char *id, const char *kind, const char *json)
+{
+    char line[MT_OUT_MAX];
+    int n = snprintf(line, sizeof(line), "@mt %s %s %s\n", id, kind, json);
+    if (n < 0) {
+        return;
+    }
+    if ((size_t)n >= sizeof(line)) {
+        /* Never emit a half line: keep the newline. */
+        line[sizeof(line) - 2] = '\n';
+        line[sizeof(line) - 1] = '\0';
+    }
+    flockfile(stdout);
+    fputs(line, stdout);
+    fflush(stdout);
+    funlockfile(stdout);
+}
+
+static void mt_reply_err(const char *id, const char *msg)
+{
+    char json[128];
+    server_json_error(msg, json, sizeof(json));
+    mt_emit(id, "err", json);
+}
+
+static void mt_reply_rules(const char *id)
+{
+    char json[24];
+    snprintf(json, sizeof(json), "{\"rules\":%d}", mt_rule_count());
+    mt_emit(id, "ok", json);
+}
+
+/* The status object (docs/mt-control.md, "Status object"). */
+static void mt_status_json(char *out, size_t max)
+{
+    char ip[16];
+    wifi_get_sta_ip(ip, sizeof(ip));
+    char ssid[66];
+    server_json_escape(wifi_ssid(), ssid, sizeof(ssid));
+
+    snprintf(out, max,
+             "{\"proto\":%d,\"role\":\"server\",\"device\":\"%s\",\"mac\":\"%s\","
+             "\"ip\":\"%s\",\"ssid\":\"%s\",\"rules\":%d,\"sensors\":%d,"
+             "\"time_synced\":%s,\"wifi\":\"%s\"}",
+             MT_PROTO, server_device_name(), server_mac_str(), ip, ssid,
+             mt_rule_count(), server_sensor_count(),
+             server_time_synced() ? "true" : "false",
+             mt_wifi_off() ? "off" : "on");
+}
+
+/* ─────────────────────────── directives ─────────────────────────── */
+
+static void mt_set_wifi(bool on)
+{
+    taskENTER_CRITICAL(&s_mux);
+    bool was_off = s_wifi_off;
+    s_wifi_off = !on;
+    taskEXIT_CRITICAL(&s_mux);
+
+    if (!on && !was_off) {
+        /* The flag is set first so the Wi-Fi watchdog does not reconnect. */
+        esp_wifi_disconnect();
+    } else if (on && was_off) {
+        esp_wifi_connect();
+    }
+}
+
+/* ─────────────────────────── commands ─────────────────────────── */
+
+static void mt_cmd_rule(const char *id, const char *line)
+{
+    mt_line_t pl;
+    const char *err = NULL;
+    if (!mt_rule_parse(line, &pl, &err)) {
+        mt_reply_err(id, err);
+        return;
+    }
+    switch (pl.kind) {
+    case MT_LINE_WIFI:
+        mt_set_wifi(pl.on);
+        break;
+    case MT_LINE_RULE: {
+        bool ok = true;
+        taskENTER_CRITICAL(&s_mux);
+        if (pl.rule.action == MT_ACT_NORMAL) {
+            mt_rules_remove(&s_rules, pl.rule.method, pl.rule.path);
+        } else {
+            ok = mt_rules_add(&s_rules, &pl.rule, &err);
+        }
+        taskEXIT_CRITICAL(&s_mux);
+        if (!ok) {
+            mt_reply_err(id, err);
+            return;
+        }
+        ESP_LOGI(TAG, "rule: %s", line);
+        break;
+    }
+    }
+    mt_reply_rules(id);
+}
+
+static void mt_cmd_clear(void)
+{
+    taskENTER_CRITICAL(&s_mux);
+    mt_rules_clear(&s_rules);
+    taskEXIT_CRITICAL(&s_mux);
+    mt_set_wifi(true);
+    ESP_LOGI(TAG, "rules cleared");
+}
+
+/* `forget <mac>`: like DELETE /devices/<mac>. */
+static void mt_cmd_forget(const char *id, const char *args)
+{
+    char mac[SERVER_MAC_STR_LEN + 1];
+    size_t len = strcspn(args, " \t");
+    if (len == 0) {
+        mt_reply_err(id, "missing mac");
+        return;
+    }
+    if (args[len + strspn(args + len, " \t")] != '\0') {
+        mt_reply_err(id, "unexpected arguments");
+        return;
+    }
+    if (!server_mac_normalize(args, len, mac)) {
+        mt_reply_err(id, "bad mac");
+        return;
+    }
+    if (!server_forget(mac)) {
+        mt_reply_err(id, "unknown device");
+        return;
+    }
+    char json[40];
+    snprintf(json, sizeof(json), "{\"ok\":true,\"sensors\":%d}", server_sensor_count());
+    mt_emit(id, "ok", json);
+}
+
+/* Reply, let the UART drain, then restart. */
+static void mt_reboot_after_reply(const char *id)
+{
+    mt_emit(id, "ok", "{\"rebooting\":true}");
+    uart_wait_tx_done(MT_UART, pdMS_TO_TICKS(500));
+    vTaskDelay(pdMS_TO_TICKS(100));
+    esp_restart();
+}
+
+static void mt_dispatch(const char *id, const char *cmd, const char *args)
+{
+    if (strcmp(cmd, "rule") == 0) {
+        mt_cmd_rule(id, args);
+        return;
+    }
+    if (strcmp(cmd, "forget") == 0) {
+        mt_cmd_forget(id, args);
+        return;
+    }
+    if (args[0] != '\0') {
+        bool known = strcmp(cmd, "ping") == 0 || strcmp(cmd, "status") == 0 ||
+                     strcmp(cmd, "clear") == 0 || strcmp(cmd, "reboot") == 0 ||
+                     strcmp(cmd, "factory-reset") == 0;
+        mt_reply_err(id, known ? "unexpected arguments" : "unknown command");
+        return;
+    }
+
+    if (strcmp(cmd, "ping") == 0) {
+        mt_emit(id, "ok", "{\"proto\":2}");
+    } else if (strcmp(cmd, "status") == 0) {
+        char json[MT_OUT_MAX - 32];
+        mt_status_json(json, sizeof(json));
+        mt_emit(id, "ok", json);
+    } else if (strcmp(cmd, "clear") == 0) {
+        mt_cmd_clear();
+        mt_reply_rules(id);
+    } else if (strcmp(cmd, "reboot") == 0) {
+        mt_reboot_after_reply(id);
+    } else if (strcmp(cmd, "factory-reset") == 0) {
+        /* Registry (NVS) + history. The server's Wi-Fi is build-time, so it
+         * is not erased. */
+        if (server_factory_reset() != ESP_OK) {
+            mt_reply_err(id, "nvs erase failed");
+            return;
+        }
+        mt_reboot_after_reply(id);
+    } else {
+        mt_reply_err(id, "unknown command");
+    }
+}
+
+static bool mt_valid_id(const char *id)
+{
+    size_t n = strlen(id);
+    if (n < 1 || n > MT_ID_MAX) {
+        return false;
+    }
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)id[i];
+        if (!(isalnum(c) || c == '_' || c == '-')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Split off the next space/tab-delimited word of *pp (NUL-terminating it
+ * in place); *pp then points past the following whitespace. */
+static char *mt_word(char **pp)
+{
+    char *p = *pp;
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    char *w = p;
+    while (*p && *p != ' ' && *p != '\t') {
+        p++;
+    }
+    if (*p) {
+        *p++ = '\0';
+        while (*p == ' ' || *p == '\t') {
+            p++;
+        }
+    }
+    *pp = p;
+    return w;
+}
+
+static void mt_handle_line(char *buf, bool too_long)
+{
+    if (strncmp(buf, "@mt ", 4) != 0) {
+        return; /* not for us */
+    }
+    char *p = buf + 4;
+    const char *id = mt_word(&p);
+    if (!mt_valid_id(id)) {
+        mt_reply_err("-", "bad id");
+        return;
+    }
+    if (too_long) {
+        mt_reply_err(id, "line too long");
+        return;
+    }
+    const char *cmd = mt_word(&p);
+    if (cmd[0] == '\0') {
+        mt_reply_err(id, "missing command");
+        return;
+    }
+    mt_dispatch(id, cmd, p);
+}
+
+static void mt_task(void *arg)
+{
+    char line[MT_LINE_MAX + 1];
+    size_t len = 0;
+    bool too_long = false;
+    uint8_t rx[64];
+
+    for (;;) {
+        int n = uart_read_bytes(MT_UART, rx, sizeof(rx), pdMS_TO_TICKS(100));
+        for (int i = 0; i < n; i++) {
+            char c = (char)rx[i];
+            if (c == '\n') {
+                if (len > 0 && line[len - 1] == '\r') {
+                    len--;
+                }
+                line[len] = '\0';
+                mt_handle_line(line, too_long);
+                len = 0;
+                too_long = false;
+            } else if (len < MT_LINE_MAX) {
+                line[len++] = c;
+            } else {
+                too_long = true; /* keep the start (for the id), drop the rest */
+            }
+        }
+    }
+}
+
+void mt_control_start(void)
+{
+    if (!uart_is_driver_installed(MT_UART)) {
+        /* RX only: stdout keeps using the VFS console path. */
+        esp_err_t err = uart_driver_install(MT_UART, 1024, 0, 0, NULL, 0);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "uart_driver_install(%d) failed: %s",
+                     MT_UART, esp_err_to_name(err));
+            return;
+        }
+    }
+    if (xTaskCreate(&mt_task, "mt_control", 6144, NULL, 5, NULL) != pdPASS) {
+        ESP_LOGE(TAG, "failed to start mt_control task");
+        return;
+    }
+    ESP_LOGI(TAG, "MT control (proto %d, role server) listening on UART%d",
+             MT_PROTO, MT_UART);
+
+    char json[MT_OUT_MAX - 32];
+    mt_status_json(json, sizeof(json));
+    mt_emit("-", "ready", json);
+}
+
+#endif /* CONFIG_MT_CONTROL */
