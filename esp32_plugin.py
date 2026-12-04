@@ -1240,8 +1240,10 @@ class Esp32Plugin(Plugin):
                  "port": b.port, "fake": False, "config": None, "build": None,
                  "board": None, "password_set": None, "pending_reboot": None,
                  "error": None}
-        if b._paused.is_set():
-            entry["error"] = "busy"  # esptool has the port (flash/reset running)
+        if b._paused.is_set() or (self.jobs and self.jobs.is_busy(b.id)):
+            # esptool has the port, or a job (a test step) is driving the board:
+            # don't put a `config get` on its console in the middle of it.
+            entry["error"] = "busy"
             return entry
         try:
             reply = b.request(None, "config get", timeout=CONFIG_GET_TIMEOUT_S)

@@ -410,6 +410,21 @@ class ConfigHttpTests(unittest.TestCase):
                          (None, None, "proto_too_old"))
         self.assertNotIn("secret123", json.dumps(body))
 
+    def test_a_board_with_a_running_job_is_busy_and_not_queried(self):
+        b0 = [b for b in self.h.plugin.boards() if b.mac == "7c:df:a1:a4:8f:00"][0]
+        fw = self.h.fws["/dev/fake0"]
+        before = len(getattr(fw, "received", []) or [])
+        with self.h.server.jobs._cond:
+            self.h.server.jobs._busy[b0.id] = "job-x"
+        try:
+            code, body = self.h.call("GET", "/config")
+        finally:
+            with self.h.server.jobs._cond:
+                del self.h.server.jobs._busy[b0.id]
+        self.assertEqual(code, 200)
+        e0 = [b for b in body["boards"] if b["mac"] == "7c:df:a1:a4:8f:00"][0]
+        self.assertEqual((e0["config"], e0["error"]), (None, "busy"))
+
     def test_a_silent_board_is_no_answer(self):
         self.h.fws["/dev/fake0"].silent = True
         code, body = self.h.call("GET", "/config")
