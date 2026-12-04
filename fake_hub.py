@@ -73,16 +73,13 @@ MAC_RE = re.compile(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$")
 NUMBER_RE = re.compile(r"^-?\d+(\.\d+)?$")
 
 
-def primary_ipv4() -> str:
-    """The address of the interface the default route uses (no packet is sent)."""
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    try:
-        s.connect(("192.0.2.1", 9))
-        return s.getsockname()[0]
-    except OSError:
-        return "127.0.0.1"
-    finally:
-        s.close()
+# The fake server's IPv4 address: advertised over mDNS and reported as its `ip`.
+# Hard-coded rather than taken from whatever address the host got from DHCP.
+# UPDATE THIS FOR YOUR NETWORK: set it to the static IP of the machine running
+# this plugin (you should know it -- your router's DHCP reservation or the
+# host's static config). It must be an address this host actually owns, or the
+# sensor boards will be sent to the wrong place. ESP32_FAKE_HUB_ADDR overrides it.
+FAKE_HUB_DEFAULT_ADDR = "192.168.125.20"
 
 
 # ───────────────────────────── rules ─────────────────────────────
@@ -300,7 +297,7 @@ class FakeHub:
                  offline_check_s: float = OFFLINE_CHECK_S, time_ticks: bool = True):
         self.port = port
         self.bind = bind
-        self.address = address or primary_ipv4()
+        self.address = address or FAKE_HUB_DEFAULT_ADDR
         self.fw = fw
         self.advertiser_factory = advertiser_factory or MdnsAdvertiser
         self.log = log or (lambda msg: None)
