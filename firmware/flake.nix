@@ -21,7 +21,7 @@
 #   SERVER_FIRMWARE=./result-server nix run .#flash-c3-release-test   (flash an --impure build)
 #   nix run .#monitor
 #
-# Host unit tests (registry, history, JSON, MT rules):
+# Host unit tests (registry, history, JSON, MT rules, MQTT codec + broker):
 #   nix build .#host-tests            (or test/host/run.sh; also in `nix flake check`)
 
 {

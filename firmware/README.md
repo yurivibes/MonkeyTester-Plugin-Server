@@ -11,6 +11,8 @@ talks **only to the server** and never to a sensor over Wi-Fi.
 
 ```
  sensor ──POST /report──▶  server  ◀──GET /devices, /devices/<mac>/history── app
+                             ║
+                             ╚══ MQTT live feed (port 1883): time + temperatures ══▶ TimeAppDemo
 ```
 
 The wire protocol (proto 1) is specified in
@@ -19,7 +21,7 @@ server side:
 
 - **Discovery**: mDNS/DNS-SD service `_tsserver._tcp` on port 80, instance name
   and hostname `tsserver-<last 6 hex of the STA MAC>` (`tsserver-1a2b3c.local`), TXT
-  `proto=1`, `mac=<aa:bb:…>`, `fw=<version>`.
+  `proto=1`, `mac=<aa:bb:…>`, `fw=<version>`, `mqtt=<broker port>`.
 - **Registry**: up to 16 sensors keyed by MAC, registered by their first
   report. When full, the sensor offline the longest is evicted; if all 16 are
   online the report gets `507`. Kept in NVS (written on registration and at
@@ -30,12 +32,23 @@ server side:
   `max(3 × interval_s, 15 s)`.
 - **Time**: SNTP (`pool.ntp.org` by default); `*_ms` fields are Unix epoch
   ms, `0` until the first sync (`time_synced`).
-- **API**: `POST /report`, `GET /info.json`, `GET /devices`,
+- **API**: `POST /report`, `GET /info.json` (with `"mqtt":<port>`), `GET /devices`,
   `GET /devices/<mac>`, `GET /devices/<mac>/history`, `DELETE /devices/<mac>`.
+- **MQTT live feed** (section 4a): a small built-in MQTT 3.1.1 broker on
+  TCP 1883 — no TLS, no auth, QoS 0, everything retained, at most 4 clients,
+  client packets capped at 4 KiB, keep-alive enforced, `+`/`#` filters,
+  clients' own publishes acknowledged and dropped. The server publishes
+  `mt/system/info` (the `/info.json` object, on change),
+  `mt/system/time` (`{"time":"10:22PM"}` every second once SNTP has synced,
+  nothing before; time zone `SERVER_TZ`) and `mt/device/<mac>` (one
+  `/devices/<mac>` entry on every report and when it goes offline; empty when
+  forgotten or evicted).
 - **Test control** (`-test` builds): the `@mt` serial protocol with
   `"role":"server"`: HTTP response rules for every API path including
   `POST /report`, `sequence` replacing every `temperature_c`, `forget <mac>`,
-  `factory-reset` (registry + history). See
+  `factory-reset` (registry + history), and the `mqtt` directives for the
+  feed (`mqtt off|on`, `mqtt publish off|on`, `mqtt payload <topic>
+  <body>|empty|normal`, `mqtt sequence <t…>|normal`). See
   **[docs/mt-control.md](docs/mt-control.md)**.
 
 Quick check against a running server:
@@ -46,6 +59,7 @@ curl http://tsserver-1a2b3c.local/info.json
 curl http://tsserver-1a2b3c.local/devices
 curl -X POST http://tsserver-1a2b3c.local/report -d \
   '{"proto":1,"mac":"7c:df:a1:a4:8f:44","device":"ts-a1a48f44","ip":"192.168.125.6","fw":"0.2.0","interval_s":3,"temperature_c":21.5,"ok":true,"err":0}'
+mosquitto_sub -h 192.168.125.20 -p 1883 -t 'mt/#' -v     # the live feed
 ```
 
 ## Build
@@ -96,8 +110,10 @@ per network: two boards built with the same address conflict.
 Nix only sees files tracked by git: `git add` new files before `nix build`.
 
 Host unit tests (registry, eviction, history buckets, online rule, NVS record,
-`/report` parsing, every JSON document, the MT rule language, the network
-settings checks and `config get` JSON; no ESP-IDF):
+`/report` parsing, every JSON document, the MT rule language incl. the `mqtt`
+directives, the network settings checks and `config get` JSON, the MQTT codec
+and topic filters, and the real broker driven over loopback TCP with POSIX
+shims for FreeRTOS/lwIP; no ESP-IDF):
 
 ```sh
 test/host/run.sh          # or: nix build .#host-tests / nix flake check
@@ -140,6 +156,9 @@ SERVER_FIRMWARE=$PWD/result-server ESP_PORT=/dev/ttyUSB0 nix run .#flash-c3-rele
 | `WIFI_STATIC_DNS` | `192.168.125.9` | DNS server with a static address; empty = the gateway (flake: `SERVER_STATIC_DNS`) |
 | `HTTP_PORT` | `80` | API port, advertised over mDNS (the protocol fixes 80) |
 | `SERVER_SNTP_SERVER` | `pool.ntp.org` | Time source |
+| `SERVER_TZ` | `UTC0` | POSIX TZ string for the `mt/system/time` display string |
+| `SERVER_MQTT_PORT` | `1883` | MQTT broker port (TXT `mqtt=`, `/info.json` `mqtt`) |
+| `SERVER_MQTT_MAX_CLIENTS` | `4` | Clients at once (1–8, ~10 KB heap each); more get CONNACK 3 |
 | `MT_CONTROL` | `n` | `@mt` serial test control (on in `-test` packages) |
 
 Flash layout: 4 MB, one 1.5 MB factory app partition, NVS at `0x9000`.
@@ -152,6 +171,9 @@ Flash layout: 4 MB, one 1.5 MB factory app partition, NVS at `0x9000`.
 | `main/server.c` | Registry lock, NVS persistence, identity, SNTP |
 | `main/http_server.c` | HTTP API and the MT rule gate |
 | `main/server_mdns.c` | `_tsserver._tcp` advertisement |
+| `main/mqtt_broker.c` | Embedded MQTT 3.1.1 broker: one task, select(), retained table, client cap (host-tested via `test/host/shim`) |
+| `main/mqtt_codec.c` | MQTT wire format, packet cap, topic filters (host-tested) |
+| `main/mqtt_feed.c` | What is published when, through the MT `mqtt` directives |
 | `main/wifi.c` | Station + re-association watchdog |
 | `main/mt_control.c`, `main/mt_rules.c` | MT control (test builds) and its rule language (host-tested) |
 

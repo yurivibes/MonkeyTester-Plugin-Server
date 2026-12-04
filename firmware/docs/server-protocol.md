@@ -158,8 +158,10 @@ it from its own list as well and simply ignores macs it does not track.
 
 ## 4a. Live feed over MQTT (time + temperatures)
 
-The server runs an **MQTT broker** (ESP-IDF `espressif/mosquitto` component)
-and is the only publisher on it. Clients (TimeAppDemo) connect as plain
+The server runs an **MQTT broker** (a small built-in MQTT 3.1.1 broker in the
+firmware, `main/mqtt_broker.c`: QoS 0, retained messages, packets from a
+client capped at 4 KiB — the same behaviour and limits as the MonkeyTester fake
+server's broker) and is the only publisher on it. Clients (TimeAppDemo) connect as plain
 clients and subscribe; they never publish.
 
 - **Broker:** TCP port `CONFIG_SERVER_MQTT_PORT` (default **1883**, advertised
