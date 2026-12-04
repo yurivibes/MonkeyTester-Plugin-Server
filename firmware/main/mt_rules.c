@@ -139,32 +139,164 @@ static bool parse_temp(const char *s, float lo, float hi, float *out)
     return true;
 }
 
-/* "<t1> [<t2> ...]" at p: 1..MT_SEQ_MAX temperatures. */
-static bool parse_sequence(const char *p, mt_rule_t *r, const char **err)
+/* "<t1> [<t2> ...]" at p: 1..MT_SEQ_MAX temperatures into vals / *n. */
+static bool parse_values(const char *p, float *vals, int *n_out, const char **err)
 {
     char tok[16];
     size_t n;
-    r->seq_n = 0;
+    int cnt = 0;
     while ((n = next_tok(&p, tok, sizeof(tok))) != 0) {
-        if (r->seq_n >= MT_SEQ_MAX) {
+        if (cnt >= MT_SEQ_MAX) {
             *err = "too many sequence values (max 8)";
             return false;
         }
         if (n >= sizeof(tok) ||
-            !parse_temp(tok, MT_SEQ_MIN_C, MT_SEQ_MAX_C, &r->seq[r->seq_n])) {
+            !parse_temp(tok, MT_SEQ_MIN_C, MT_SEQ_MAX_C, &vals[cnt])) {
             *err = "bad sequence value (number, -55 to 125)";
             return false;
         }
-        r->seq_n++;
+        cnt++;
     }
-    if (r->seq_n == 0) {
+    if (cnt == 0) {
         *err = "missing sequence values";
+        return false;
+    }
+    *n_out = cnt;
+    return true;
+}
+
+static bool parse_sequence(const char *p, mt_rule_t *r, const char **err)
+{
+    if (!parse_values(p, r->seq, &r->seq_n, err)) {
         return false;
     }
     r->action  = MT_ACT_SEQUENCE;
     r->status  = 200;
     r->seq_pos = 0;
     return true;
+}
+
+/* ─────────────────────────── mqtt directives ─────────────────────────── */
+
+static bool is_hex_lower(char c)
+{
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+}
+
+bool mt_mqtt_topic_valid(const char *topic)
+{
+    if (strcmp(topic, "mt/system/time") == 0 || strcmp(topic, "mt/system/info") == 0) {
+        return true;
+    }
+    static const char dev[] = "mt/device/";
+    if (strncmp(topic, dev, sizeof(dev) - 1) != 0) {
+        return false;
+    }
+    const char *m = topic + sizeof(dev) - 1;
+    if (strlen(m) != 17) {
+        return false;
+    }
+    for (int i = 0; i < 17; i++) {
+        if (i % 3 == 2 ? m[i] != ':' : !is_hex_lower(m[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* "<on|off>" alone at *pp, with the "expected ..." message for anything else. */
+static bool parse_on_off_only(const char **pp, bool *on, const char *expected,
+                              const char **err)
+{
+    char tok[8];
+    size_t n = next_tok(pp, tok, sizeof(tok));
+    if (n == 0 || n >= sizeof(tok) ||
+        (strcmp(tok, "on") != 0 && strcmp(tok, "off") != 0) ||
+        *skip_ws(*pp) != '\0') {
+        *err = expected;
+        return false;
+    }
+    *on = strcmp(tok, "on") == 0;
+    return true;
+}
+
+/* The words after "mqtt". */
+static bool parse_mqtt(const char *p, mt_mqtt_line_t *m, const char **err)
+{
+    char tok[MT_TOPIC_MAX];
+    size_t n = next_tok(&p, tok, sizeof(tok));
+    if (n == 0) {
+        *err = "expected mqtt on|off, publish, payload or sequence";
+        return false;
+    }
+    if (strcmp(tok, "on") == 0 || strcmp(tok, "off") == 0) {
+        if (*skip_ws(p) != '\0') {
+            *err = "unexpected text after on/off";
+            return false;
+        }
+        m->op = MT_MQTT_ON;
+        m->on = strcmp(tok, "on") == 0;
+        return true;
+    }
+    if (strcmp(tok, "publish") == 0) {
+        m->op = MT_MQTT_PUBLISH;
+        return parse_on_off_only(&p, &m->on, "expected mqtt publish on|off", err);
+    }
+    if (strcmp(tok, "sequence") == 0) {
+        const char *rest = p;
+        n = next_tok(&p, tok, sizeof(tok));
+        if (n > 0 && n < sizeof(tok) && strcmp(tok, "normal") == 0 &&
+            *skip_ws(p) == '\0') {
+            m->op = MT_MQTT_SEQUENCE_NORMAL;
+            return true;
+        }
+        m->op = MT_MQTT_SEQUENCE;
+        return parse_values(rest, m->seq, &m->seq_n, err);
+    }
+    if (strcmp(tok, "payload") == 0) {
+        n = next_tok(&p, tok, sizeof(tok));
+        if (n == 0) {
+            *err = "expected mqtt payload <topic> <body>|empty|normal";
+            return false;
+        }
+        if (n >= sizeof(tok)) {
+            *err = "topic too long (max 63)";
+            return false;
+        }
+        if (!mt_mqtt_topic_valid(tok)) {
+            *err = "bad topic: write the whole topic, mt/system/time, "
+                   "mt/system/info or mt/device/<mac> (mac lower case with colons)";
+            return false;
+        }
+        memcpy(m->topic, tok, n + 1);
+        const char *body = skip_ws(p);
+        size_t blen = strlen(body);
+        while (blen > 0 && is_ws(body[blen - 1])) {
+            blen--;
+        }
+        if (blen == 0) {
+            *err = "expected mqtt payload <topic> <body>|empty|normal";
+            return false;
+        }
+        if (blen == 6 && strncmp(body, "normal", 6) == 0) {
+            m->op = MT_MQTT_PAYLOAD_NORMAL;
+            return true;
+        }
+        m->op = MT_MQTT_PAYLOAD;
+        if (blen == 5 && strncmp(body, "empty", 5) == 0) {
+            m->body[0] = '\0';
+            return true;
+        }
+        if (blen > MT_RULE_BODY_MAX) {
+            *err = "payload too long (max 200 bytes)";
+            return false;
+        }
+        memcpy(m->body, body, blen);
+        m->body[blen] = '\0';
+        return true;
+    }
+    *err = "unknown mqtt directive (on, off, publish, payload or sequence)";
+    return false;
 }
 
 bool mt_rule_parse(const char *line, mt_line_t *out, const char **err)
@@ -186,6 +318,10 @@ bool mt_rule_parse(const char *line, mt_line_t *out, const char **err)
         out->kind = MT_LINE_WIFI;
         return parse_on_off(&p, &out->on, err);
     }
+    if (strcmp(tok, "mqtt") == 0) {
+        out->kind = MT_LINE_MQTT;
+        return parse_mqtt(p, &out->mqtt, err);
+    }
 
     mt_rule_t *r = &out->rule;
     out->kind = MT_LINE_RULE;
@@ -198,7 +334,7 @@ bool mt_rule_parse(const char *line, mt_line_t *out, const char **err)
     } else if (strcmp(tok, "ANY") == 0) {
         r->method = MT_M_ANY;
     } else {
-        *err = "expected GET, POST, DELETE, ANY or wifi";
+        *err = "expected GET, POST, DELETE, ANY, wifi or mqtt";
         return false;
     }
 
@@ -273,13 +409,111 @@ bool mt_rules_add(mt_rules_t *t, const mt_rule_t *rule, const char **err)
             return true;
         }
     }
-    if (t->n >= MT_RULES_MAX) {
+    if (mt_rules_count(t) >= MT_RULES_MAX) {
         if (err) {
             *err = "too many rules (max 16)";
         }
         return false;
     }
     t->r[t->n++] = *rule;
+    return true;
+}
+
+int mt_rules_count(const mt_rules_t *t)
+{
+    return t->n + t->mp_n + (t->mseq_on ? 1 : 0);
+}
+
+bool mt_mqtt_payload_set(mt_rules_t *t, const char *topic, const char *body,
+                         const char **err)
+{
+    if (strlen(topic) >= MT_TOPIC_MAX || strlen(body) > MT_RULE_BODY_MAX) {
+        if (err) {
+            *err = "payload too long (max 200 bytes)";
+        }
+        return false;
+    }
+    for (int i = 0; i < t->mp_n; i++) {
+        if (strcmp(t->mp[i].topic, topic) == 0) {
+            strcpy(t->mp[i].body, body);
+            return true;
+        }
+    }
+    if (mt_rules_count(t) >= MT_RULES_MAX) {
+        if (err) {
+            *err = "too many rules (max 16)";
+        }
+        return false;
+    }
+    strcpy(t->mp[t->mp_n].topic, topic);
+    strcpy(t->mp[t->mp_n].body, body);
+    t->mp_n++;
+    return true;
+}
+
+bool mt_mqtt_payload_remove(mt_rules_t *t, const char *topic)
+{
+    for (int i = 0; i < t->mp_n; i++) {
+        if (strcmp(t->mp[i].topic, topic) == 0) {
+            for (int j = i + 1; j < t->mp_n; j++) {
+                t->mp[j - 1] = t->mp[j];
+            }
+            t->mp_n--;
+            return true;
+        }
+    }
+    return false;
+}
+
+const mt_mqtt_payload_t *mt_mqtt_payload_find(const mt_rules_t *t,
+                                              const char *topic)
+{
+    for (int i = 0; i < t->mp_n; i++) {
+        if (strcmp(t->mp[i].topic, topic) == 0) {
+            return &t->mp[i];
+        }
+    }
+    return NULL;
+}
+
+bool mt_mqtt_sequence_set(mt_rules_t *t, const float *vals, int n,
+                          const char **err)
+{
+    if (n < 1 || n > MT_SEQ_MAX) {
+        if (err) {
+            *err = "missing sequence values";
+        }
+        return false;
+    }
+    if (!t->mseq_on && mt_rules_count(t) >= MT_RULES_MAX) {
+        if (err) {
+            *err = "too many rules (max 16)";
+        }
+        return false;
+    }
+    memcpy(t->mseq, vals, (size_t)n * sizeof(float));
+    t->mseq_n = n;
+    t->mseq_pos = 0;
+    t->mseq_on = true;
+    return true;
+}
+
+bool mt_mqtt_sequence_clear(mt_rules_t *t)
+{
+    bool was = t->mseq_on;
+    t->mseq_on = false;
+    t->mseq_n = 0;
+    t->mseq_pos = 0;
+    return was;
+}
+
+bool mt_mqtt_sequence_next(mt_rules_t *t, float *out)
+{
+    if (!t->mseq_on || t->mseq_n <= 0) {
+        return false;
+    }
+    *out = t->mseq[t->mseq_pos];
+    t->mseq_pos = (t->mseq_pos + 1) % t->mseq_n;
     return true;
 }
 
@@ -300,6 +534,8 @@ bool mt_rules_remove(mt_rules_t *t, mt_method_t method, const char *path)
 void mt_rules_clear(mt_rules_t *t)
 {
     t->n = 0;
+    t->mp_n = 0;
+    mt_mqtt_sequence_clear(t);
 }
 
 const mt_rule_t *mt_rules_find(const mt_rules_t *t, mt_method_t method,
