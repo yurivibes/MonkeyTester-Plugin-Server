@@ -3,8 +3,7 @@
 ## Purpose
 The `ESP32-SERVER` device plugin for MonkeyTester: owns the `role: hub`
 ("server") ESP32 boards on its host, builds and flashes their firmware, drives
-them over the MT control serial protocol (including their run-time network
-config), and runs the fake software server (:8092, mDNS `tshub-fake`) while no
+them over the MT control serial protocol, and runs the fake software server (:8092, mDNS `tshub-fake`) while no
 hub board is attached. The server FIRMWARE lives in this repo too, in
 `firmware/` (ESP-IDF, C, its own Nix subflake, docs and host tests; see
 `firmware/README.md`). The sibling ESP32-SENSOR plugin owns the sensor boards.
@@ -37,7 +36,7 @@ anything; that section is the single source for them. In short:
   language and the run-time config follow `firmware/docs/server-protocol.md` and
   `firmware/docs/mt-control.md`. Change the doc first, then the firmware, then the
   plugin and `tests/fake_board.py` (the fake firmware must stay in step with the
-  real one; bump the MT `proto` for new commands). For boards, `expect` relays
+  real one; bump the MT `proto` for new or removed commands). For boards, `expect` relays
   rule lines without interpreting them; don't add parsing or validation of board
   rules in the plugin. The one exception is the network settings: the plugin
   checks them with `device_config.py`, which must match `firmware/main/mt_config.c`.
@@ -49,10 +48,18 @@ anything; that section is the single source for them. In short:
   must build without warnings (`nix log <out> | tr '\r' '\n' | grep warning:`).
   nix only sees git-tracked files: `git add` new files before building. The
   subflake's source root is `firmware/` itself (`cleanSource ./.`).
+- **Network settings are build-time only; Build & Flash is the only save**
+  (docs/firmware-config.md). The firmware has no run-time override (no `config
+  set`/`reset`, no NVS `mtcfg`; `config get` is read-only, MT proto 4), the plugin
+  has no `config`/`reboot` actions and `/config` is GET-only (POST -> 405). A
+  passed `flash` of the bundled build stores its six values as the plugin's
+  stored values; a `firmware_dir` flash never touches them. Don't add a run-time
+  config path back without a new spec.
 - **The Wi-Fi password is write-only.** Never return it over HTTP or serial, in a
   job's `params` (actions list it in `Action.secret`, shown as `***`), in job logs
   (`Board.request(..., log_as=...)`) or in test output. `build_defaults.json` in
-  the state dir is the only place the plugin keeps it (mode 0600).
+  the state dir (the stored values of the last passed bundled flash) is the only
+  place the plugin keeps it (mode 0600).
 - **Sensor boards are never ours.** A node that answers `status` with `role: sensor`
   (or never answers MT control — that counts as a sensor) is probed, dropped and
   its console lock released so ESP32-SENSOR adopts it. Hub actions (`forget`)
@@ -103,8 +110,8 @@ anything; that section is the single source for them. In short:
 ## Tests
 `nix run .#tests` (or `python3 -m unittest discover -s tests` with pyserial
 installed), and `bash firmware/test/host/run.sh` for the firmware's host tests.
-They use `tests/fake_board.py` (fake firmware: MT control proto 3 on the hub,
-with `config get|set|reset` over an in-memory NVS), `tests/fake_esptool.py` and
+They use `tests/fake_board.py` (fake firmware: MT control proto 4 on the hub,
+read-only `config get` of its build values), `tests/fake_esptool.py` and
 `tests/fake_nix.py` (`ESP32_NIX`: stands in for `nix build` of the bundled
 firmware); harnesses pass a temp `state_dir`, so `~/.local/state` is never
 touched. The fakes cover both transports (`FakeSerial` carries a port kind, a CDC-ACM one
