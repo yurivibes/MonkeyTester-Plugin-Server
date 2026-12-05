@@ -1,7 +1,6 @@
 /*
- * wifi.h — the server's station: joins the network read at boot (netcfg.h:
- * the build-time values, or in test builds the ones saved with MT
- * `config set`; the server has no provisioning) and keeps it joined.
+ * wifi.h — the server's station: joins the build-time network (netcfg.h;
+ * the server has no provisioning) and keeps it joined.
  */
 #ifndef WIFI_H_
 #define WIFI_H_
@@ -24,7 +23,7 @@ void wifi_start(const char *hostname);
 /* Current STA address ("192.168.1.50") or "" (no lease). Thread-safe. */
 void wifi_get_sta_ip(char *dst, int max);
 
-/* The SSID in use since boot (netcfg_boot(MT_CFG_WIFI_SSID)). */
+/* The SSID the station uses (netcfg_value(MT_CFG_WIFI_SSID)). */
 const char *wifi_ssid(void);
 
 /* true: the station runs on its static address; false: DHCP (`ip` is

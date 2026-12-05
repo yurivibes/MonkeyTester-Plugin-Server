@@ -1,9 +1,9 @@
 /*
- * mt_control.c — serial test-control protocol (MT control, proto 3), server
+ * mt_control.c — serial test-control protocol (MT control, proto 4), server
  * flavour. Adapted from the Esp32-Sensor firmware; see
  * docs/mt-control.md for the protocol, mt_rules.c for the rule language
  * http_server.c for how rules are applied to requests, and mt_config.c /
- * netcfg.c for the run-time network settings (`config get|set|reset`).
+ * netcfg.c for the network settings (`config get`, read-only).
  *
  * Compiled into every build, but the body only exists with
  * CONFIG_MT_CONTROL=y (on in the flake's `…-test` packages).
@@ -49,7 +49,7 @@
 #endif
 
 #define MT_UART        CONFIG_ESP_CONSOLE_UART_NUM
-#define MT_PROTO       3
+#define MT_PROTO       4
 #define MT_LINE_MAX    256  /* request line limit (without the newline) */
 #define MT_OUT_MAX     1024 /* reply line buffer (`config get` with long SSIDs) */
 #define MT_ID_MAX      16
@@ -131,14 +131,12 @@ static void mt_status_json(char *out, size_t max)
     snprintf(out, max,
              "{\"proto\":%d,\"role\":\"server\",\"device\":\"%s\",\"mac\":\"%s\","
              "\"ip\":\"%s\",\"ssid\":\"%s\",\"rules\":%d,\"sensors\":%d,"
-             "\"time_synced\":%s,\"wifi\":\"%s\",\"ip_mode\":\"%s\","
-             "\"pending_reboot\":%s}",
+             "\"time_synced\":%s,\"wifi\":\"%s\",\"ip_mode\":\"%s\"}",
              MT_PROTO, server_device_name(), server_mac_str(), ip, ssid,
              mt_rule_count(), server_sensor_count(),
              server_time_synced() ? "true" : "false",
              mt_wifi_off() ? "off" : "on",
-             wifi_static_ip() ? "static" : "dhcp",
-             netcfg_pending_reboot() ? "true" : "false");
+             wifi_static_ip() ? "static" : "dhcp");
 }
 
 /* ─────────────────────────── directives ─────────────────────────── */
@@ -251,100 +249,29 @@ static char *mt_word(char **pp)
 
 /* ─────────────────────────── config ─────────────────────────── */
 
-/* `config get` */
-static void mt_config_get(const char *id)
-{
-    static char eff[MT_CFG_COUNT][MT_CFG_VALUE_MAX + 1]; /* mt task only */
-    mt_cfg_values_t ev, bv;
-    for (int k = 0; k < MT_CFG_COUNT; k++) {
-        netcfg_effective((mt_cfg_key_t)k, eff[k], sizeof(eff[k]));
-        ev.v[k] = eff[k];
-        bv.v[k] = netcfg_build((mt_cfg_key_t)k);
-    }
-    char json[MT_OUT_MAX - 32];
-    if (mt_cfg_get_json(&ev, &bv, netcfg_saved_mask(), netcfg_pending_reboot(),
-                        json, sizeof(json)) == 0) {
-        mt_reply_err(id, "reply too long");
-        return;
-    }
-    mt_emit(id, "ok", json);
-}
-
-/* `config set <key> <value...>`: check, save to NVS (next boot). */
-static void mt_config_set(const char *id, char *args)
-{
-    char *key = NULL, *value = NULL;
-    if (!mt_cfg_split_set(args, &key, &value)) {
-        mt_reply_err(id, "missing key");
-        return;
-    }
-    int k = mt_cfg_key_find(key);
-    if (k < 0) {
-        mt_reply_err(id, "unknown key");
-        return;
-    }
-    const char *err = NULL;
-    if (!mt_cfg_validate((mt_cfg_key_t)k, value, &err)) {
-        mt_reply_err(id, err);
-        return;
-    }
-    if (netcfg_save((mt_cfg_key_t)k, value) != ESP_OK) {
-        mt_reply_err(id, "nvs write failed");
-        return;
-    }
-    char json[96];
-    snprintf(json, sizeof(json), "{\"saved\":\"%s\",\"pending_reboot\":%s}",
-             mt_cfg_key_name((mt_cfg_key_t)k),
-             netcfg_pending_reboot() ? "true" : "false");
-    mt_emit(id, "ok", json);
-}
-
-/* `config reset [<key>]`: drop one saved key or all of them. */
-static void mt_config_reset(const char *id, char *args)
-{
-    char *p = args;
-    char *key = mt_word(&p);
-    if (*p != '\0') {
-        mt_reply_err(id, "unexpected arguments");
-        return;
-    }
-    int k = -1;
-    if (key[0] != '\0') {
-        k = mt_cfg_key_find(key);
-        if (k < 0) {
-            mt_reply_err(id, "unknown key");
-            return;
-        }
-    }
-    if (netcfg_reset(k) != ESP_OK) {
-        mt_reply_err(id, "nvs erase failed");
-        return;
-    }
-    char keys[96];
-    mt_cfg_keys_json(netcfg_saved_mask(), keys, sizeof(keys));
-    char json[160];
-    snprintf(json, sizeof(json), "{\"board\":%s,\"pending_reboot\":%s}", keys,
-             netcfg_pending_reboot() ? "true" : "false");
-    mt_emit(id, "ok", json);
-}
-
+/* `config get`: the network settings (the build-time values). */
 static void mt_cmd_config(const char *id, char *args)
 {
     char *p = args;
     const char *sub = mt_word(&p);
-    if (strcmp(sub, "get") == 0) {
-        if (*p != '\0') {
-            mt_reply_err(id, "unexpected arguments");
-            return;
-        }
-        mt_config_get(id);
-    } else if (strcmp(sub, "set") == 0) {
-        mt_config_set(id, p);
-    } else if (strcmp(sub, "reset") == 0) {
-        mt_config_reset(id, p);
-    } else {
-        mt_reply_err(id, "expected config get, set or reset");
+    if (strcmp(sub, "get") != 0) {
+        mt_reply_err(id, "expected config get");
+        return;
     }
+    if (*p != '\0') {
+        mt_reply_err(id, "unexpected arguments");
+        return;
+    }
+    mt_cfg_values_t v;
+    for (int k = 0; k < MT_CFG_COUNT; k++) {
+        v.v[k] = netcfg_value((mt_cfg_key_t)k);
+    }
+    char json[MT_OUT_MAX - 32];
+    if (mt_cfg_get_json(&v, json, sizeof(json)) == 0) {
+        mt_reply_err(id, "reply too long");
+        return;
+    }
+    mt_emit(id, "ok", json);
 }
 
 /* Reply, let the UART drain, then restart. */
@@ -392,9 +319,8 @@ static void mt_dispatch(const char *id, const char *cmd, char *args)
     } else if (strcmp(cmd, "reboot") == 0) {
         mt_reboot_after_reply(id);
     } else if (strcmp(cmd, "factory-reset") == 0) {
-        /* Registry (NVS) + history, and the network settings saved on the
-         * board (mtcfg): the board comes back with its build-time values. */
-        if (server_factory_reset() != ESP_OK || netcfg_reset(-1) != ESP_OK) {
+        /* Registry (NVS) + history. */
+        if (server_factory_reset() != ESP_OK) {
             mt_reply_err(id, "nvs erase failed");
             return;
         }

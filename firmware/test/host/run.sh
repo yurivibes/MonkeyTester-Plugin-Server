@@ -4,7 +4,7 @@
 #   server_core  registry, eviction, history buckets, online rule, NVS record,
 #             POST /report parsing, every JSON document (main/server_core.c)
 #   mt_rules  the MT control rule language (main/mt_rules.c)
-#   mt_config run-time config keys, value checks, `config get` JSON
+#   mt_config network settings keys, value checks, `config get` JSON
 #             (main/mt_config.c)
 #
 #   test/host/run.sh          (also: nix flake check / nix build .#host-tests)
