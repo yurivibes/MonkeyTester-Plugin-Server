@@ -1,12 +1,10 @@
 /*
  * wifi.c — the server's station (adapted from the Esp32-Sensor
  * firmware's wifi.c, without provisioning). The network and addressing
- * come from netcfg.c, read once at boot: the build-time values
- * (CONFIG_WIFI_SSID / CONFIG_WIFI_PASSWORD / CONFIG_WIFI_STATIC_*), or in
- * test builds the values saved on the board with MT `config set` (NVS
- * namespace mtcfg). Changes take effect at the next reboot. The Wi-Fi
- * driver's own NVS storage is off (RAM only), so nothing stale there can
- * override them. A 1 Hz watchdog keeps the station associated and restarts
+ * are the build-time values from netcfg.c (CONFIG_WIFI_SSID /
+ * CONFIG_WIFI_PASSWORD / CONFIG_WIFI_STATIC_*); changing them means a new
+ * build. The Wi-Fi driver's own NVS storage is off (RAM only), so nothing
+ * stale there can override them. A 1 Hz watchdog keeps the station associated and restarts
  * DHCP when an association gets no lease. Power save is off: the server is
  * a server.
  *
@@ -60,7 +58,7 @@ void wifi_get_sta_ip(char *dst, int max)
 
 const char *wifi_ssid(void)
 {
-    return netcfg_boot(MT_CFG_WIFI_SSID);
+    return netcfg_value(MT_CFG_WIFI_SSID);
 }
 
 static void apply_static_dns(void);
@@ -158,10 +156,10 @@ static void apply_static_dns(void)
  * error leaves DHCP on. */
 static void configure_static_ip(esp_netif_t *sta)
 {
-    const char *addr = netcfg_boot(MT_CFG_IP);
-    const char *mask = netcfg_boot(MT_CFG_NETMASK);
-    const char *gw = netcfg_boot(MT_CFG_GATEWAY);
-    const char *dns = netcfg_boot(MT_CFG_DNS)[0] != '\0' ? netcfg_boot(MT_CFG_DNS) : gw;
+    const char *addr = netcfg_value(MT_CFG_IP);
+    const char *mask = netcfg_value(MT_CFG_NETMASK);
+    const char *gw = netcfg_value(MT_CFG_GATEWAY);
+    const char *dns = netcfg_value(MT_CFG_DNS)[0] != '\0' ? netcfg_value(MT_CFG_DNS) : gw;
     esp_netif_ip_info_t ip = { 0 };
     esp_ip4_addr_t dns_ip;
 
@@ -219,7 +217,7 @@ void wifi_start(const char *hostname)
     esp_event_handler_register(IP_EVENT, ESP_EVENT_ANY_ID, &event_handler, NULL);
 
     const char *ssid = wifi_ssid();
-    const char *password = netcfg_boot(MT_CFG_WIFI_PASSWORD);
+    const char *password = netcfg_value(MT_CFG_WIFI_PASSWORD);
     wifi_config_t cfg = { 0 };
     /* Fixed-size fields: a 32-byte SSID / 64-byte password fill them
      * without a NUL, which is what the driver expects. */
@@ -242,8 +240,7 @@ void wifi_start(const char *hostname)
 
     if (ssid[0] == '\0') {
         ESP_LOGE(TAG, "no Wi-Fi network configured (wifi_ssid is empty); "
-                      "rebuild with SERVER_WIFI_SSID set, or MT `config set "
-                      "wifi_ssid` on a test build");
+                      "rebuild with SERVER_WIFI_SSID set");
     }
     xTaskCreate(&wifi_task, "wifi_task", 3072, NULL, 5, NULL);
 }

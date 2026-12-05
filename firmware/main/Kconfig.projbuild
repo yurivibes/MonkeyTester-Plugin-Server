@@ -8,10 +8,9 @@ menu "Server: Wi-Fi (home network)"
             time. The flake fills it from the SERVER_WIFI_SSID
             environment variable (`nix build --impure`, see README.md).
             Empty = the server does not try to connect. These six
-            settings are the board's defaults: test builds (MT_CONTROL)
-            can override each one at run time over MT control
-            (`config set`, saved in NVS namespace mtcfg, applied at the
-            next reboot; `config reset` / `factory-reset` drop them).
+            settings are the only source of the network config: nothing
+            changes them at run time (test builds can read them with MT
+            `config get`). A new value means a new build and flash.
 
     config WIFI_PASSWORD
         string "Wi-Fi password"
@@ -81,9 +80,8 @@ menu "Test control"
             a test harness (the MonkeyTester-Esp32 plugin) can load HTTP
             response rules for the server's API (status/body, delay, hang,
             sequence), turn the station off, forget sensors,
-            factory-reset the registry and change the network settings
-            saved on the board (`config get|set|reset`, NVS). Rules are
-            RAM only. On in every
+            factory-reset the registry and read the network settings
+            (`config get`). Rules are RAM only. On in every
             "-test" flake package; never in production firmware.
             Protocol: docs/mt-control.md.
 

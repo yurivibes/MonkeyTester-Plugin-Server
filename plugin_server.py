@@ -620,13 +620,13 @@ class Plugin:
         except ValueError as e:
             raise HttpError(400, "bad_request", str(e)) from None
 
-    # Optional GET/POST /config (a plugin-specific settings document). A plugin
-    # without one answers 404 like any unknown route.
+    # Optional GET /config (a plugin-specific, read-only settings document). A
+    # plugin without one answers 404 like any unknown route.
     def config_get(self) -> dict:
         raise HttpError(404, "not_found", "no route for /config")
 
-    def config_post(self, body) -> dict:
-        raise HttpError(404, "not_found", "no route for /config")
+    def has_config(self) -> bool:
+        return type(self).config_get is not Plugin.config_get
 
 
 # ───────────────────────────── HTTP ─────────────────────────────
@@ -765,7 +765,7 @@ def make_handler(plugin: Plugin, jobs: JobManager, token: str | None):
             if method == "GET" and parts == ["actions"]:
                 return self._send(200, {"actions": [a.to_json()
                                                     for a in plugin.actions().values()]})
-            if parts == ["config"] and method in ("GET", "POST"):
+            if parts == ["config"] and (method == "GET" or plugin.has_config()):
                 return self._config(method)
             if method == "POST" and parts == ["jobs"]:
                 body = self._json_body()
@@ -793,12 +793,14 @@ def make_handler(plugin: Plugin, jobs: JobManager, token: str | None):
 
         def _config(self, method):
             # /config errors say {"error": <code>, "message": <why>} (plus the
-            # usual "code"): docs/firmware-config.md.
+            # usual "code"): docs/firmware-config.md. /config is read-only: the
+            # values change only by building and flashing (the `flash` action).
             try:
-                if method == "GET":
-                    body = plugin.config_get()
-                else:
-                    body = plugin.config_post(self._json_body())
+                if method != "GET":
+                    raise HttpError(405, "method_not_allowed",
+                                    f"{method} /config is not supported: /config is "
+                                    "read-only (change the settings with the flash action)")
+                body = plugin.config_get()
             except HttpError as e:
                 if not self._body_done:
                     self.close_connection = True

@@ -1,6 +1,7 @@
 /*
- * test_mt_config.c — host unit tests for the run-time config checks and
- * JSON (main/mt_config.c, docs/mt-control.md "Run-time config").
+ * test_mt_config.c — host unit tests for the network settings checks and
+ * the `config get` JSON (main/mt_config.c, docs/mt-control.md "Network
+ * settings").
  *
  *   test/host/run.sh
  */
@@ -70,10 +71,6 @@ static void test_keys(void)
     CHECK(mt_cfg_key_find("") == -1);
     CHECK(mt_cfg_key_find(NULL) == -1);
     CHECK(mt_cfg_key_name(MT_CFG_COUNT) == NULL);
-    /* NVS keys are at most 15 chars. */
-    for (int k = 0; k < MT_CFG_COUNT; k++) {
-        CHECK(strlen(mt_cfg_key_name((mt_cfg_key_t)k)) <= 15);
-    }
 }
 
 static void test_ip4(void)
@@ -147,81 +144,47 @@ static void test_validate(void)
     bad(MT_CFG_COUNT, "x", "unknown key");
 }
 
-static void test_split(void)
-{
-    char a1[] = "wifi_ssid My Net";
-    char *k = NULL, *v = NULL;
-    CHECK(mt_cfg_split_set(a1, &k, &v));
-    CHECK_EQ_STR(k, "wifi_ssid");
-    CHECK_EQ_STR(v, "My Net");
-
-    char a2[] = "wifi_ssid  lead";  /* one separator: the value keeps a space */
-    CHECK(mt_cfg_split_set(a2, &k, &v));
-    CHECK_EQ_STR(k, "wifi_ssid");
-    CHECK_EQ_STR(v, " lead");
-
-    char a3[] = "dns";
-    CHECK(mt_cfg_split_set(a3, &k, &v));
-    CHECK_EQ_STR(k, "dns");
-    CHECK_EQ_STR(v, "");
-
-    char a4[] = "dns ";
-    CHECK(mt_cfg_split_set(a4, &k, &v));
-    CHECK_EQ_STR(k, "dns");
-    CHECK_EQ_STR(v, "");
-
-    char a5[] = "  ip\t192.168.1.2";
-    CHECK(mt_cfg_split_set(a5, &k, &v));
-    CHECK_EQ_STR(k, "ip");
-    CHECK_EQ_STR(v, "192.168.1.2");
-
-    char a6[] = "   ";
-    CHECK(!mt_cfg_split_set(a6, &k, &v));
-    char a7[] = "";
-    CHECK(!mt_cfg_split_set(a7, &k, &v));
-}
-
 static void test_json(void)
 {
     char out[1024];
-    CHECK(mt_cfg_keys_json(0, out, sizeof(out)) == 2);
-    CHECK_EQ_STR(out, "[]");
-    mt_cfg_keys_json((1u << MT_CFG_IP) | (1u << MT_CFG_WIFI_PASSWORD), out, sizeof(out));
-    CHECK_EQ_STR(out, "[\"wifi_password\",\"ip\"]");
-
-    mt_cfg_values_t build = { { "HoneyPot", "secret12", "192.168.125.20",
-                                "255.255.255.0", "192.168.125.1", "192.168.125.9" } };
-    mt_cfg_values_t eff = build;
-    eff.v[MT_CFG_IP] = "192.168.125.30";
-    size_t n = mt_cfg_get_json(&eff, &build, 1u << MT_CFG_IP, true, out, sizeof(out));
+    mt_cfg_values_t v = { { "HoneyPot", "secret12", "192.168.125.20",
+                            "255.255.255.0", "192.168.125.1", "192.168.125.9" } };
+    size_t n = mt_cfg_get_json(&v, out, sizeof(out));
     CHECK(n == strlen(out));
     CHECK_EQ_STR(out,
-        "{\"config\":{\"wifi_ssid\":\"HoneyPot\",\"ip\":\"192.168.125.30\","
+        "{\"config\":{\"wifi_ssid\":\"HoneyPot\",\"ip\":\"192.168.125.20\","
         "\"netmask\":\"255.255.255.0\",\"gateway\":\"192.168.125.1\","
-        "\"dns\":\"192.168.125.9\"},"
-        "\"build\":{\"wifi_ssid\":\"HoneyPot\",\"ip\":\"192.168.125.20\","
-        "\"netmask\":\"255.255.255.0\",\"gateway\":\"192.168.125.1\","
-        "\"dns\":\"192.168.125.9\"},"
-        "\"board\":[\"ip\"],\"password_set\":true,\"pending_reboot\":true}");
+        "\"dns\":\"192.168.125.9\"},\"password_set\":true}");
     CHECK(strstr(out, "secret12") == NULL);
+    CHECK(strstr(out, "wifi_password") == NULL);
+    /* proto 4: no saved-on-board layer any more */
+    CHECK(strstr(out, "\"build\"") == NULL);
+    CHECK(strstr(out, "\"board\"") == NULL);
+    CHECK(strstr(out, "pending_reboot") == NULL);
 
     /* Escaping, empty password, NULL values. */
     mt_cfg_values_t odd = { { "a\"b\\c", "", "dhcp", NULL, NULL, "" } };
-    mt_cfg_get_json(&odd, &odd, 0, false, out, sizeof(out));
+    mt_cfg_get_json(&odd, out, sizeof(out));
     CHECK(strstr(out, "\"wifi_ssid\":\"a\\\"b\\\\c\"") != NULL);
+    CHECK(strstr(out, "\"ip\":\"dhcp\"") != NULL);
     CHECK(strstr(out, "\"netmask\":\"\"") != NULL);
-    CHECK(strstr(out, "\"password_set\":false,\"pending_reboot\":false}") != NULL);
+    CHECK(strstr(out, "\"dns\":\"\"},\"password_set\":false}") != NULL);
+    mt_cfg_values_t nopw = v;
+    nopw.v[MT_CFG_WIFI_PASSWORD] = NULL;
+    mt_cfg_get_json(&nopw, out, sizeof(out));
+    CHECK(strstr(out, "\"password_set\":false}") != NULL);
 
     /* Worst case fits the reply buffer budget (MT_OUT_MAX - 32 in mt_control). */
     mt_cfg_values_t big = { { "\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"",
                               "x", "255.255.255.255", "255.255.255.255",
                               "255.255.255.255", "255.255.255.255" } };
-    n = mt_cfg_get_json(&big, &big, 0x3f, true, out, 1024 - 32);
+    n = mt_cfg_get_json(&big, out, 1024 - 32);
     CHECK(n > 0);
 
     /* Too small: 0 and an empty string. */
-    CHECK(mt_cfg_get_json(&build, &build, 0, false, out, 20) == 0);
+    CHECK(mt_cfg_get_json(&v, out, 20) == 0);
     CHECK(out[0] == '\0');
+    CHECK(mt_cfg_get_json(&v, out, 0) == 0);
 }
 
 int main(void)
@@ -229,7 +192,6 @@ int main(void)
     test_keys();
     test_ip4();
     test_validate();
-    test_split();
     test_json();
     printf("%s: %d checks, %d failures\n",
            s_failures ? "FAILED" : "OK", s_checks, s_failures);

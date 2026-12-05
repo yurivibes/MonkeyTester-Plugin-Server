@@ -63,14 +63,12 @@ component in IDF 5.x; the build runs offline, so the flake vendors it with
 | `firmware-esp32-release` | classic ESP32 | – |
 | `firmware-esp32-release-test` | classic ESP32 | ✓ |
 
-The server has no provisioning: **its Wi-Fi network is set at build time**
-(these are the board's defaults). On `-test` builds every network setting can
-also be changed at run time over MT control (`config set`, saved on the board,
-applied at the next reboot; `factory-reset` drops it): see
-[docs/mt-control.md](docs/mt-control.md), "Run-time config". The
-MonkeyTester-Plugin-Server plugin (this repo's root) builds and flashes this
-firmware with settings (`ESP32-SERVER: flash ip=…`) and changes them on a board
-(`ESP32-SERVER: config ip=…`).
+The server has no provisioning: **its Wi-Fi network and addressing are set at
+build time**, and nothing changes them at run time. To change a setting, build
+and flash a new firmware. `-test` builds can report the values they were built
+with over MT control (`config get`; see [docs/mt-control.md](docs/mt-control.md),
+"Network settings"). The MonkeyTester-Plugin-Server plugin (this repo's root)
+builds and flashes this firmware with settings (`ESP32-SERVER: flash ip=…`).
 Flake evaluation is pure, so pass it through the environment with `--impure`:
 
 ```sh
@@ -98,8 +96,8 @@ per network: two boards built with the same address conflict.
 Nix only sees files tracked by git: `git add` new files before `nix build`.
 
 Host unit tests (registry, eviction, history buckets, online rule, NVS record,
-`/report` parsing, every JSON document, the MT rule language, the run-time
-config checks and `config get` JSON; no ESP-IDF):
+`/report` parsing, every JSON document, the MT rule language, the network
+settings checks and `config get` JSON; no ESP-IDF):
 
 ```sh
 test/host/run.sh          # or: nix build .#host-tests / nix flake check

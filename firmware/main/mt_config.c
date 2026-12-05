@@ -1,5 +1,5 @@
 /*
- * mt_config.c — run-time network settings: key names, value checks and the
+ * mt_config.c — network settings: key names, value checks and the
  * `config get` JSON (see mt_config.h). Pure C, host unit-tested.
  */
 
@@ -143,26 +143,6 @@ bool mt_cfg_validate(mt_cfg_key_t key, const char *value, const char **err)
     return true;
 }
 
-bool mt_cfg_split_set(char *args, char **key, char **value)
-{
-    char *p = args;
-    while (*p == ' ' || *p == '\t') {
-        p++;
-    }
-    if (*p == '\0') {
-        return false;
-    }
-    *key = p;
-    while (*p && *p != ' ' && *p != '\t') {
-        p++;
-    }
-    if (*p) {
-        *p++ = '\0'; /* exactly one separator: the rest is the value */
-    }
-    *value = p;
-    return true;
-}
-
 /* ── JSON ── */
 
 typedef struct {
@@ -215,22 +195,6 @@ static size_t jb_done(jb_t *w)
     return w->n;
 }
 
-static void jb_keys(jb_t *w, unsigned mask)
-{
-    bool first = true;
-    jb_raw(w, "[");
-    for (int k = 0; k < MT_CFG_COUNT; k++) {
-        if (mask & (1u << k)) {
-            if (!first) {
-                jb_raw(w, ",");
-            }
-            first = false;
-            jb_str(w, s_names[k]);
-        }
-    }
-    jb_raw(w, "]");
-}
-
 static void jb_values(jb_t *w, const mt_cfg_values_t *v)
 {
     bool first = true;
@@ -250,35 +214,17 @@ static void jb_values(jb_t *w, const mt_cfg_values_t *v)
     jb_raw(w, "}");
 }
 
-size_t mt_cfg_keys_json(unsigned mask, char *out, size_t cap)
+size_t mt_cfg_get_json(const mt_cfg_values_t *values, char *out, size_t cap)
 {
     jb_t w = { out, cap, 0, cap == 0 };
     if (cap) {
         out[0] = '\0';
     }
-    jb_keys(&w, mask);
-    return jb_done(&w);
-}
-
-size_t mt_cfg_get_json(const mt_cfg_values_t *eff, const mt_cfg_values_t *build,
-                       unsigned board_mask, bool pending_reboot,
-                       char *out, size_t cap)
-{
-    jb_t w = { out, cap, 0, cap == 0 };
-    if (cap) {
-        out[0] = '\0';
-    }
-    const char *pw = eff->v[MT_CFG_WIFI_PASSWORD];
+    const char *pw = values->v[MT_CFG_WIFI_PASSWORD];
     jb_raw(&w, "{\"config\":");
-    jb_values(&w, eff);
-    jb_raw(&w, ",\"build\":");
-    jb_values(&w, build);
-    jb_raw(&w, ",\"board\":");
-    jb_keys(&w, board_mask);
+    jb_values(&w, values);
     jb_raw(&w, ",\"password_set\":");
     jb_raw(&w, (pw != NULL && pw[0] != '\0') ? "true" : "false");
-    jb_raw(&w, ",\"pending_reboot\":");
-    jb_raw(&w, pending_reboot ? "true" : "false");
     jb_raw(&w, "}");
     return jb_done(&w);
 }

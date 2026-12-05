@@ -11,7 +11,6 @@ left is esptool's own; UsjNodes models the ttyACM index moving after that reset.
 
 import json
 import os
-import re
 import threading
 import time
 
@@ -20,45 +19,14 @@ from board import PORT_USB_SERIAL_JTAG, port_kind
 
 SENSOR_NO_HTTP = "no HTTP server; set rules on the hub"
 
-# The hub's run-time config (firmware/main/mt_config.c, docs/mt-control.md
-# "Run-time config"), in key order.
+# The hub's network settings (firmware/main/mt_config.c, docs/mt-control.md
+# "Network settings"), in key order: build-time values, read-only.
 CONFIG_KEYS = ("wifi_ssid", "wifi_password", "ip", "netmask", "gateway", "dns")
 HUB_BUILD = {"wifi_ssid": "Home", "wifi_password": "secret123", "ip": "192.168.125.20",
              "netmask": "255.255.255.0", "gateway": "192.168.125.1",
              "dns": "192.168.125.9"}
 # The lease the fake hub "gets" when its ip is dhcp.
 HUB_DHCP_LEASE = "192.168.125.57"
-_IP4 = re.compile(r"^(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2})){3}$")
-
-
-def _ip4(s):
-    return bool(_IP4.match(s)) and all(int(x) <= 255 for x in s.split("."))
-
-
-def config_check(key, value):
-    """The firmware's mt_cfg_validate: the err text, or None."""
-    n = len(value.encode())
-    if key == "wifi_ssid":
-        return "ssid too long" if n > 32 else None
-    if key == "wifi_password":
-        return "password too long" if n > 64 else (
-            "password too short" if 0 < n < 8 else None)
-    if key == "ip":
-        return None if value == "dhcp" or _ip4(value) else "bad ip"
-    if key == "netmask":
-        if not _ip4(value):
-            return "bad netmask"
-        b = [int(x) for x in value.split(".")]
-        m = (b[0] << 24) | (b[1] << 16) | (b[2] << 8) | b[3]
-        inv = ~m & 0xFFFFFFFF
-        return None if m and inv & (inv + 1) == 0 else "bad netmask"
-    if key == "gateway":
-        return None if _ip4(value) else "bad gateway"
-    if key == "dns":
-        return None if value == "" or _ip4(value) else "bad dns"
-    return "unknown key"
-
-
 class FakeFirmware:
     """role: None = sensor firmware from before roles (HTTP rules, no `role` in
     its status); "sensor" = the hub-era sensor (no HTTP server: HTTP rules are
@@ -70,15 +38,12 @@ class FakeFirmware:
         self.mac = mac
         self.mt = mt
         self.role = role
-        # MT control proto: the hub firmware is at 3 (`config`), sensors at 2.
-        # proto=2 on a hub = firmware from before run-time config.
-        self.proto = proto or (3 if role == "hub" else 2)
-        # hub: build-time settings (what it was flashed with) and the values
-        # saved on the board (NVS mtcfg: they survive reboots, not
-        # factory-reset); boot_cfg = the values in use since the last boot.
+        # MT control proto: the hub firmware is at 4 (read-only `config get`),
+        # sensors at 2. proto=2 on a hub = firmware from before `config`.
+        self.proto = proto or (4 if role == "hub" else 2)
+        # hub: the build-time settings (what it was flashed with), the only
+        # source of its network config; read at boot.
         self.build = dict(HUB_BUILD)
-        self.nvs = {}
-        self.boot_cfg = dict(self.build)
         self.sensors = set()  # hub: macs it knows
         # "softap" or "ble": the build's provisioning transport. None: firmware
         # from before prov-start (no transport/prov_on/ble_name in its status).
@@ -110,14 +75,6 @@ class FakeFirmware:
     hub_ip = "192.168.125.20"
     hub_ssid = "Home"
 
-    def effective(self):
-        cfg = dict(self.build)
-        cfg.update(self.nvs)
-        return cfg
-
-    def pending_reboot(self):
-        return self.effective() != self.boot_cfg
-
     def status(self):
         if self.role == "hub":
             st = {"proto": self.proto, "role": "hub",
@@ -126,8 +83,7 @@ class FakeFirmware:
                   "rules": len(self.rules), "sensors": len(self.sensors),
                   "time_synced": True, "wifi": self.wifi}
             if self.proto >= 3:
-                st.update(ip_mode="dhcp" if self.boot_cfg["ip"] == "dhcp" else "static",
-                          pending_reboot=self.pending_reboot())
+                st.update(ip_mode="dhcp" if self.build["ip"] == "dhcp" else "static")
             return st
         name = "BJF-" + self.mac.replace(":", "")[6:]
         st = {"proto": 2, "device": "ts-" + self.mac.replace(":", "")[4:], "mac": self.mac,
@@ -149,10 +105,9 @@ class FakeFirmware:
         self.reboots += 1
         self._reset_state()
         if self.role == "hub" and self.proto >= 3:
-            # wifi.c reads the effective settings once, at boot
-            self.boot_cfg = self.effective()
-            self.hub_ssid = self.boot_cfg["wifi_ssid"]
-            ip = self.boot_cfg["ip"]
+            # wifi.c uses the build-time settings
+            self.hub_ssid = self.build["wifi_ssid"]
+            ip = self.build["ip"]
             self.hub_ip = HUB_DHCP_LEASE if ip == "dhcp" else ip
 
         def run():
@@ -174,9 +129,7 @@ class FakeFirmware:
         rid, cmd, args = parts[0], parts[1], parts[2:]
         try:
             if cmd == "config" and self.role == "hub" and self.proto >= 3:
-                # `config set` takes the rest of the line verbatim
-                rest = line[4:].split(None, 2)[2] if len(parts) > 2 else ""
-                payload = self.handle_config(rest)
+                payload = self.handle_config(args)
             else:
                 payload = self.handle(cmd, args)
         except ValueError as e:
@@ -243,46 +196,16 @@ class FakeFirmware:
         self.rules[(method, path)] = resp
 
     def config_get(self):
-        def readable(cfg):
-            return {k: cfg[k] for k in CONFIG_KEYS if k != "wifi_password"}
-        eff = self.effective()
-        return {"config": readable(eff), "build": readable(self.build),
-                "board": [k for k in CONFIG_KEYS if k in self.nvs],
-                "password_set": bool(eff["wifi_password"]),
-                "pending_reboot": self.pending_reboot()}
+        return {"config": {k: self.build[k] for k in CONFIG_KEYS if k != "wifi_password"},
+                "password_set": bool(self.build["wifi_password"])}
 
-    def handle_config(self, rest):
-        """`config get | set <key> <value…> | reset [<key>]` (mt_control.c)."""
-        sub, _, args = rest.lstrip(" \t").partition(" ")
-        if sub == "get":
-            if args.strip():
-                raise ValueError("unexpected arguments")
-            return self.config_get()
-        if sub == "set":
-            args = args.lstrip(" \t")
-            if not args:
-                raise ValueError("missing key")
-            key, _, value = args.partition(" ")
-            if key not in CONFIG_KEYS:
-                raise ValueError("unknown key")
-            why = config_check(key, value)
-            if why:
-                raise ValueError(why)
-            self.nvs[key] = value
-            return {"saved": key, "pending_reboot": self.pending_reboot()}
-        if sub == "reset":
-            words = args.split()
-            if len(words) > 1:
-                raise ValueError("unexpected arguments")
-            if words:
-                if words[0] not in CONFIG_KEYS:
-                    raise ValueError("unknown key")
-                self.nvs.pop(words[0], None)
-            else:
-                self.nvs = {}
-            return {"board": [k for k in CONFIG_KEYS if k in self.nvs],
-                    "pending_reboot": self.pending_reboot()}
-        raise ValueError("expected config get, set or reset")
+    def handle_config(self, args):
+        """`config get` (mt_control.c, proto 4: read-only)."""
+        if not args or args[0] != "get":
+            raise ValueError("expected config get")
+        if args[1:]:
+            raise ValueError("unexpected arguments")
+        return self.config_get()
 
     def handle(self, cmd, args):
         if cmd == "ping":
@@ -299,8 +222,6 @@ class FakeFirmware:
             if cmd == "factory-reset":
                 if self.role == "hub":
                     self.sensors = set()
-                    if self.proto >= 3:
-                        self.nvs = {}  # mtcfg too: back to the flashed values
                 else:
                     self.provisioned_ssid = ""
             return {"rebooting": True}

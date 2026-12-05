@@ -194,8 +194,8 @@ class ContractTests(unittest.TestCase):
     def test_actions_have_schemas(self):
         code, a = self.h.call("GET", "/actions")
         names = {x["name"]: x for x in a["actions"]}
-        self.assertEqual(sorted(names), ["clear", "config", "expect", "factory-reset",
-                                         "flash", "forget", "reboot", "reset"])
+        self.assertEqual(sorted(names), ["clear", "expect", "factory-reset",
+                                         "flash", "forget", "reset"])
         self.assertEqual(names["flash"]["params"]["firmware_dir"]["type"], "path")
         self.assertEqual(names["expect"]["params"]["script"],
                          {"type": "string", "required": True,
@@ -443,7 +443,7 @@ class ActionTests(unittest.TestCase):
         job = self.h.run("reset")
         self.assertEqual(job["state"], "passed", job)
         self.assertEqual(self.fw.reboots, before + 1)
-        self.assertEqual(job["result"]["status"]["proto"], 3)
+        self.assertEqual(job["result"]["status"]["proto"], 4)
 
     def test_reset_fails_without_ready_line(self):
         self.fw.ready_on_boot = False
@@ -616,7 +616,7 @@ class UsjTests(unittest.TestCase):
         job = self.h.run("reset")
         self.assertEqual(job["state"], "passed", job)
         self.assertEqual(self.fw.reboots, before + 1)  # the tool's hard reset, not a pin
-        self.assertEqual(job["result"]["status"]["proto"], 3)
+        self.assertEqual(job["result"]["status"]["proto"], 4)
         with open(self.h.log) as f:
             argv = json.loads(f.readline())
         self.assertIn("flash-id", argv)  # identify only: esptool has no reset command
