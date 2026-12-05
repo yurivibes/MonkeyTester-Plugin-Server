@@ -1,11 +1,13 @@
-"""Server network settings: names, checks, build defaults and the bundled-firmware
-build (docs/firmware-config.md).
+"""Server network settings: names, checks, the stored values and the
+bundled-firmware build (docs/firmware-config.md).
 
-The six settings are the firmware's (firmware/docs/mt-control.md, "Run-time
-config"): `wifi_ssid`, `wifi_password`, `ip`, `netmask`, `gateway`, `dns`. The
-checks here are the firmware's own (firmware/main/mt_config.c), so a value the
-plugin accepts is one the board accepts. The password is write-only: nothing in
-this module ever hands it back (`password_set` only).
+The six settings are the firmware's (firmware/docs/mt-control.md, "Network
+settings"): `wifi_ssid`, `wifi_password`, `ip`, `netmask`, `gateway`, `dns`.
+They are build-time values: the only way to change a board's settings is to
+build the firmware with them and flash it. The checks here are the firmware's
+own (firmware/main/mt_config.c), so a value the plugin accepts is one the
+firmware accepts. The password is write-only: nothing in this module ever
+hands it back (`password_set` only).
 
 Standard library only.
 """
@@ -144,10 +146,12 @@ def public(values: dict) -> dict:
     return out
 
 
-class BuildDefaults:
-    """`build_defaults.json` in the plugin's state dir (mode 0600): the values the
-    plugin bakes into a firmware it builds when a `flash` step leaves a key out.
-    An unset key falls back to the firmware's Kconfig default."""
+class StoredSettings:
+    """The values of the last passed `flash` of the bundled firmware, in
+    `build_defaults.json` in the plugin's state dir (mode 0600; the file name
+    is kept from when these were editable build defaults, so values saved then
+    carry over). A `flash` that leaves a key out bakes in the stored value; a
+    key never stored falls back to the firmware's Kconfig default."""
 
     FILE = "build_defaults.json"
 
@@ -175,32 +179,24 @@ class BuildDefaults:
         return out
 
     def effective(self) -> dict:
-        """Kconfig defaults overlaid with the saved values (password included:
+        """Kconfig defaults overlaid with the stored values (password included:
         for the build only)."""
         out = kconfig_defaults(self.kconfig_path)
         out.update(self.saved())
         return out
 
-    def merge(self, changes: dict) -> None:
-        """Apply `{key: value|None}`; None unsets a key. Raises ValueError
-        ("<key>: <why>") before writing anything."""
-        if not isinstance(changes, dict):
-            raise ValueError("build_defaults must be an object")
-        unknown = sorted(set(changes) - set(SETTINGS))
-        if unknown:
-            raise ValueError(f"{unknown[0]}: unknown key")
-        for k, v in changes.items():
-            if v is not None:
-                why = check(k, v)
-                if why:
-                    raise ValueError(f"{k}: {why}")
+    def store(self, values: dict) -> None:
+        """Replace the stored values with `values` (all six settings, as
+        flashed). Raises ValueError ("<key>: <why>") before writing anything."""
+        data = {}
+        for k in SETTINGS:
+            if k not in values:
+                raise ValueError(f"{k}: missing")
+            why = check(k, values[k])
+            if why:
+                raise ValueError(f"{k}: {why}")
+            data[k] = values[k]
         with self._lock:
-            data = self.saved()
-            for k, v in changes.items():
-                if v is None:
-                    data.pop(k, None)
-                else:
-                    data[k] = v
             os.makedirs(self.state_dir, mode=0o700, exist_ok=True)
             fd, tmp = tempfile.mkstemp(prefix=self.FILE + ".", dir=self.state_dir)
             try:

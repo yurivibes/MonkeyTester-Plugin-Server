@@ -1,6 +1,7 @@
-"""Run-time board config, soft reboot, building the bundled firmware, and
-GET/POST /config (docs/firmware-config.md), against the fake hub firmware
-(tests/fake_board.py, MT control proto 3), the fake esptool and the fake nix.
+"""Network settings: building and flashing the bundled firmware (the only way to
+change them), the stored values, and GET /config (docs/firmware-config.md),
+against the fake hub firmware (tests/fake_board.py, MT control proto 4), the
+fake esptool and the fake nix.
 
 Run: python3 -m unittest discover -s tests
 """
@@ -111,43 +112,36 @@ class ChecksTests(unittest.TestCase):
 
 
 class FakeFirmwareConfigTests(unittest.TestCase):
-    """The fake hub firmware follows mt_control.c's `config` commands."""
+    """The fake hub firmware follows mt_control.c's read-only `config get`."""
 
     def setUp(self):
         self.fw = FakeFirmware(role="hub")
 
-    def test_set_is_pending_until_boot(self):
-        self.assertEqual(self.fw.handle_config("set ip 192.168.125.30"),
-                         {"saved": "ip", "pending_reboot": True})
-        self.assertEqual(self.fw.status()["ip"], "192.168.125.20")
-        self.fw.boot()
+    def test_get_is_the_build_values(self):
+        self.assertEqual(self.fw.handle_config(["get"]), {
+            "config": {"wifi_ssid": "Home", "ip": "192.168.125.20",
+                       "netmask": "255.255.255.0", "gateway": "192.168.125.1",
+                       "dns": "192.168.125.9"},
+            "password_set": True})
         st = self.fw.status()
-        self.assertEqual((st["ip"], st["pending_reboot"], st["ip_mode"]),
-                         ("192.168.125.30", False, "static"))
-        self.assertEqual(self.fw.handle_config("get")["board"], ["ip"])
+        self.assertEqual((st["proto"], st["ip_mode"]), (4, "static"))
+        self.assertNotIn("pending_reboot", st)
 
-    def test_value_keeps_spaces(self):
-        self.fw.handle_config("set wifi_ssid  My Net")
-        self.assertEqual(self.fw.nvs["wifi_ssid"], " My Net")
-
-    def test_errors(self):
-        for line, err in [("set mqtt_port 1", "unknown key"), ("set ip 1.2.3", "bad ip"),
-                          ("set", "missing key"), ("reset foo", "unknown key"),
-                          ("get x", "unexpected arguments"),
-                          ("frob", "expected config get, set or reset")]:
+    def test_set_and_reset_are_gone(self):
+        for args, err in [(["set", "ip", "192.168.125.30"], "expected config get"),
+                          (["reset"], "expected config get"), ([], "expected config get"),
+                          (["get", "x"], "unexpected arguments")]:
             with self.assertRaisesRegex(ValueError, err):
-                self.fw.handle_config(line)
+                self.fw.handle_config(args)
 
-    def test_dhcp_and_factory_reset(self):
-        self.fw.handle_config("set ip dhcp")
+    def test_dhcp_build(self):
+        self.fw.build["ip"] = "dhcp"
         self.fw.boot()
         self.assertEqual((self.fw.status()["ip"], self.fw.status()["ip_mode"]),
                          (HUB_DHCP_LEASE, "dhcp"))
-        self.fw.handle("factory-reset", [])
-        self.assertEqual(self.fw.nvs, {})
 
 
-class ConfigActionTests(unittest.TestCase):
+class RemovedActionsTests(unittest.TestCase):
     def setUp(self):
         self.h = Harness()
         self.fw = self.h.fws["/dev/fake0"]
@@ -155,96 +149,27 @@ class ConfigActionTests(unittest.TestCase):
     def tearDown(self):
         self.h.close()
 
-    def test_no_keys_reads_the_config(self):
-        job = self.h.run("config")
-        self.assertEqual(job["state"], "passed", job)
-        cfg = job["result"]["config"]
-        self.assertEqual(cfg["config"]["ip"], "192.168.125.20")
-        self.assertEqual(cfg["build"]["wifi_ssid"], "Home")
-        self.assertEqual((cfg["board"], cfg["password_set"], cfg["pending_reboot"]),
-                         ([], True, False))
-        self.assertNotIn("wifi_password", cfg["config"])
-        self.assertEqual(self.fw.reboots, 0)
+    def test_config_and_reboot_actions_are_gone(self):
+        names = set(self.h.plugin.actions())
+        self.assertFalse({"config", "reboot"} & names, names)
+        for action in ("config", "reboot"):
+            code, body = self.h.call("POST", "/jobs", {"device": self.fw.mac,
+                                                       "action": action, "params": {}})
+            self.assertEqual((code, body["code"]), (404, "unknown_action"), (action, body))
+        self.assertFalse(any(" config " in ln or ln.endswith(" reboot")
+                             for ln in self.fw.received), self.fw.received)
 
-    def test_set_reboots_and_the_board_comes_back_on_the_new_ip(self):
-        job = self.h.run("config", {"ip": "192.168.125.30", "gateway": "192.168.125.1"})
-        self.assertEqual(job["state"], "passed", job)
-        self.assertEqual(self.fw.reboots, 1)
-        r = job["result"]
-        self.assertEqual((r["saved"], r["rebooted"], r["reset"]),
-                         (["ip", "gateway"], True, False))
-        self.assertEqual(r["status"]["ip"], "192.168.125.30")
-        self.assertEqual(r["config"]["board"], ["ip", "gateway"])
-        self.assertFalse(r["config"]["pending_reboot"])
-        self.assertTrue(any("config set ip 192.168.125.30" in ln for ln in self.fw.received))
-
-    def test_reboot_false_leaves_it_pending(self):
-        job = self.h.run("config", {"ip": "dhcp", "reboot": "false"})
-        self.assertEqual(job["state"], "passed", job)
-        self.assertEqual(self.fw.reboots, 0)
-        self.assertTrue(job["result"]["config"]["pending_reboot"])
-        self.assertEqual(job["result"]["config"]["config"]["ip"], "dhcp")
-
-    def test_reset_true_goes_back_to_the_flashed_values(self):
-        self.fw.nvs = {"ip": "192.168.125.30", "dns": ""}
-        self.fw.boot()
-        job = self.h.run("config", {"reset": True})
-        self.assertEqual(job["state"], "passed", job)
-        self.assertEqual(self.fw.nvs, {})
-        self.assertEqual(job["result"]["status"]["ip"], "192.168.125.20")
-        self.assertEqual(job["result"]["config"]["board"], [])
-
-    def test_reset_then_set(self):
-        self.fw.nvs = {"dns": ""}
-        job = self.h.run("config", {"reset": "true", "ip": "192.168.125.31"})
-        self.assertEqual(job["state"], "passed", job)
-        self.assertEqual(self.fw.nvs, {"ip": "192.168.125.31"})
-
-    def test_bad_value_is_bad_request_and_nothing_is_sent(self):
-        job = self.h.run("config", {"ip": "192.168.125"})
-        self.assertEqual(job["state"], "error")
-        self.assertEqual(job["error"]["code"], "bad_request")
-        self.assertTrue(job["error"]["message"].startswith("ip: bad ip"), job["error"])
-        self.assertFalse(any("config" in line for line in self.fw.received))
-
-    def test_password_never_leaves_the_plugin(self):
-        job = self.h.run("config", {"wifi_password": PASSWORD})
-        self.assertEqual(job["state"], "passed", job)
-        self.assertEqual(self.fw.nvs["wifi_password"], PASSWORD)
-        self.assertEqual(job["params"]["wifi_password"], "***")
-        self.assertNotIn(PASSWORD, job_text(job))
-        self.assertIn("config set wifi_password ***", "\n".join(job["log"]))
-
-    def test_old_firmware_is_proto_too_old(self):
-        self.h.close()
-        self.h = Harness(protos=(2,))
-        job = self.h.run("config")
-        self.assertEqual(job["state"], "failed")
-        self.assertEqual(job["error"]["code"], "proto_too_old")
-
-    def test_reboot_action(self):
-        self.fw.nvs = {"ip": "192.168.125.30"}
-        job = self.h.run("reboot")
-        self.assertEqual(job["state"], "passed", job)
-        self.assertEqual(self.fw.reboots, 1)
-        self.assertEqual(job["result"]["status"]["ip"], "192.168.125.30")
-        self.assertIn("reboot", self.fw.received[-1])
-
-    def test_factory_reset_drops_the_board_config(self):
-        self.fw.nvs = {"ip": "192.168.125.30"}
-        self.fw.boot()
+    def test_factory_reset_keeps_the_build_values(self):
         job = self.h.run("factory-reset")
         self.assertEqual(job["state"], "passed", job)
         self.assertEqual(job["result"]["status"]["ip"], "192.168.125.20")
-        self.assertEqual(self.fw.nvs, {})
 
 
 class FakeHubTests(unittest.TestCase):
     def test_hardware_only_actions_are_unsupported(self):
         h = Harness(fake_hub="on", ports=())
         try:
-            for action, params in [("config", {}), ("config", {"ip": "dhcp"}),
-                                   ("reboot", {}), ("flash", {"ip": "192.168.125.30"})]:
+            for action, params in [("flash", {"ip": "192.168.125.30"})]:
                 job = h.run(action, params, device="tshub-fake")
                 self.assertEqual(job["state"], "error", (action, job))
                 self.assertEqual(job["error"]["code"], "unsupported", (action, job))
@@ -289,9 +214,13 @@ class BuildFlashTests(unittest.TestCase):
         with open(self.esptool_log) as f:
             return [json.loads(line) for line in f if line.strip()]
 
-    def test_builds_with_params_over_defaults_over_kconfig(self):
-        self.h.plugin.build_defaults.merge({"wifi_ssid": "HoneyPot", "wifi_password": PASSWORD,
-                                            "dns": ""})
+    def stored_file(self):
+        with open(os.path.join(self.state, "build_defaults.json")) as f:
+            return json.load(f)
+
+    def test_builds_with_params_over_stored_over_kconfig(self):
+        self.h.plugin.stored.store(dict(dc.kconfig_defaults(KCONFIG), wifi_ssid="HoneyPot",
+                                        wifi_password=PASSWORD, dns=""))
         job = self.h.run("flash", {"ip": "192.168.125.30"}, timeout_ms=60000)
         self.assertEqual(job["state"], "passed", job)
         (run,) = self.nix_runs()
@@ -317,6 +246,60 @@ class BuildFlashTests(unittest.TestCase):
         self.assertIn("status", r)  # waited for the ready line (release-test)
         self.assertNotIn(PASSWORD, job_text(job))
         self.assertEqual(self.h.plugin.boards()[0].model, "ESP32-C3")
+        # passed: the flashed values are the stored values now
+        self.assertIs(r["stored"], True)
+        self.assertEqual(self.stored_file(), {
+            "wifi_ssid": "HoneyPot", "wifi_password": PASSWORD, "ip": "192.168.125.30",
+            "netmask": "255.255.255.0", "gateway": "192.168.125.1", "dns": ""})
+        path = os.path.join(self.state, "build_defaults.json")
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+
+    def test_first_flash_stores_all_six_from_kconfig_and_params(self):
+        self.assertFalse(os.path.exists(os.path.join(self.state, "build_defaults.json")))
+        job = self.h.run("flash", {"wifi_ssid": "HoneyPot", "wifi_password": PASSWORD},
+                         timeout_ms=60000)
+        self.assertEqual(job["state"], "passed", job)
+        self.assertEqual(self.stored_file(), dict(dc.kconfig_defaults(KCONFIG),
+                                                  wifi_ssid="HoneyPot",
+                                                  wifi_password=PASSWORD))
+
+    def test_left_out_password_is_the_stored_one(self):
+        job = self.h.run("flash", {"wifi_ssid": "HoneyPot", "wifi_password": PASSWORD},
+                         timeout_ms=60000)
+        self.assertEqual(job["state"], "passed", job)
+        # next flash: other ip, no password -> the password last flashed
+        job = self.h.run("flash", {"ip": "192.168.125.31"}, timeout_ms=60000)
+        self.assertEqual(job["state"], "passed", job)
+        second = self.nix_runs()[1]["env"]
+        self.assertEqual((second["SERVER_WIFI_PASSWORD"], second["SERVER_WIFI_SSID"],
+                          second["SERVER_STATIC_IP"]), (PASSWORD, "HoneyPot", "192.168.125.31"))
+        self.assertEqual(self.stored_file()["ip"], "192.168.125.31")
+        self.assertEqual(self.stored_file()["wifi_password"], PASSWORD)
+        # a null password is "left out" too
+        job = self.h.run("flash", {"wifi_password": None}, timeout_ms=60000)
+        self.assertEqual(job["state"], "passed", job)
+        self.assertEqual(self.nix_runs()[2]["env"]["SERVER_WIFI_PASSWORD"], PASSWORD)
+
+    def test_empty_password_is_an_open_network(self):
+        self.h.plugin.stored.store(dict(dc.kconfig_defaults(KCONFIG), wifi_ssid="HoneyPot",
+                                        wifi_password=PASSWORD))
+        job = self.h.run("flash", {"wifi_password": ""}, timeout_ms=60000)
+        self.assertEqual(job["state"], "passed", job)
+        self.assertEqual(self.nix_runs()[0]["env"]["SERVER_WIFI_PASSWORD"], "")
+        self.assertEqual(self.stored_file()["wifi_password"], "")
+        self.assertEqual(self.stored_file()["wifi_ssid"], "HoneyPot")
+
+    def test_failed_flash_stores_nothing(self):
+        self.h.plugin.stored.store(dict(dc.kconfig_defaults(KCONFIG), wifi_ssid="Old"))
+        os.environ["FAKE_NIX_RC"] = "1"
+        job = self.h.run("flash", {"wifi_ssid": "New"}, timeout_ms=60000)
+        self.assertEqual(job["state"], "error")
+        self.assertEqual(self.stored_file()["wifi_ssid"], "Old")
+        os.environ.pop("FAKE_NIX_RC")
+        os.environ["FAKE_ESPTOOL_RC"] = "2"
+        job = self.h.run("flash", {"wifi_ssid": "New"}, timeout_ms=60000)
+        self.assertNotEqual(job["state"], "passed", job)
+        self.assertEqual(self.stored_file()["wifi_ssid"], "Old")
 
     def test_password_param_is_redacted(self):
         job = self.h.run("flash", {"wifi_password": PASSWORD}, timeout_ms=60000)
@@ -374,46 +357,70 @@ class BuildFlashTests(unittest.TestCase):
         job = self.h.run("flash", {"firmware_dir": build})
         self.assertEqual(job["state"], "passed", job)
         self.assertNotIn("build", job["result"])
+        # a firmware_dir flash (test steps) never touches the stored values
+        self.assertNotIn("stored", job["result"])
+        self.assertFalse(os.path.exists(os.path.join(self.state, "build_defaults.json")))
 
 
 class ConfigHttpTests(unittest.TestCase):
     def setUp(self):
         self.state = tempfile.mkdtemp()
         self.h = Harness(state_dir=self.state, ports=("/dev/fake0", "/dev/fake1"),
-                         protos=(3, 2))
+                         protos=(4, 2))
 
     def tearDown(self):
         self.h.close()
 
     def test_get_config(self):
-        self.h.fws["/dev/fake0"].nvs = {"ip": "192.168.125.30"}
+        self.h.fws["/dev/fake0"].build["ip"] = "192.168.125.30"
         code, body = self.h.call("GET", "/config")
         self.assertEqual(code, 200, body)
+        self.assertEqual(sorted(body), ["boards", "device_config", "settings", "variants"])
         self.assertIs(body["device_config"], True)
         self.assertEqual(body["settings"], list(dc.SETTINGS))
         self.assertEqual(body["variants"], ["release-test", "release"])
-        self.assertEqual(body["build_defaults"], {
-            "wifi_ssid": "", "password_set": False, "ip": "192.168.125.20",
-            "netmask": "255.255.255.0", "gateway": "192.168.125.1", "dns": "192.168.125.9"})
         boards = {b["mac"]: b for b in body["boards"]}
         self.assertEqual(len(boards), 2)
         b0 = boards["7c:df:a1:a4:8f:00"]
-        self.assertEqual(b0["config"]["ip"], "192.168.125.30")
-        self.assertEqual(b0["build"]["ip"], "192.168.125.20")
-        self.assertEqual((b0["board"], b0["password_set"], b0["pending_reboot"], b0["error"]),
-                         (["ip"], True, True, None))
+        self.assertEqual(sorted(b0), sorted(["mac", "device", "chip", "port", "fake",
+                                             "config", "password_set", "error"]))
+        self.assertEqual(b0["config"], {"wifi_ssid": "Home", "ip": "192.168.125.30",
+                                        "netmask": "255.255.255.0",
+                                        "gateway": "192.168.125.1", "dns": "192.168.125.9"})
+        self.assertEqual((b0["password_set"], b0["error"]), (True, None))
         self.assertEqual((b0["port"], b0["fake"], b0["chip"], b0["device"]),
                          ("/dev/fake0", False, None, "tshub-a48f00"))
-        self.assertEqual(sorted(b0["config"]), sorted(dc.READABLE))
         b1 = boards["7c:df:a1:a4:8f:01"]
-        self.assertEqual((b1["config"], b1["build"], b1["error"]),
+        self.assertEqual(sorted(b1), sorted(b0))
+        self.assertEqual((b1["config"], b1["password_set"], b1["error"]),
                          (None, None, "proto_too_old"))
         self.assertNotIn("secret123", json.dumps(body))
 
+    def test_proto3_board_still_reads(self):
+        """A board on the proto 3 firmware answers `config get` with extra keys;
+        only the contract's keys come through."""
+        fw = self.h.fws["/dev/fake0"]
+        orig = fw.config_get
+        fw.config_get = lambda: dict(orig(), build={"ip": "x"}, board=["ip"],
+                                     pending_reboot=True)
+        code, body = self.h.call("GET", "/config")
+        self.assertEqual(code, 200)
+        b0 = [b for b in body["boards"] if b["mac"] == "7c:df:a1:a4:8f:00"][0]
+        self.assertEqual(sorted(b0["config"]), sorted(dc.READABLE))
+        for k in ("build", "board", "pending_reboot"):
+            self.assertNotIn(k, b0)
+
+    def test_stored_values_are_not_in_get_config(self):
+        self.h.plugin.stored.store(dict(dc.kconfig_defaults(KCONFIG), wifi_ssid="Stored",
+                                        wifi_password=PASSWORD))
+        code, body = self.h.call("GET", "/config")
+        self.assertEqual(code, 200)
+        self.assertNotIn("build_defaults", body)
+        self.assertNotIn(PASSWORD, json.dumps(body))
+        self.assertNotIn("Stored", json.dumps(body))
+
     def test_a_board_with_a_running_job_is_busy_and_not_queried(self):
         b0 = [b for b in self.h.plugin.boards() if b.mac == "7c:df:a1:a4:8f:00"][0]
-        fw = self.h.fws["/dev/fake0"]
-        before = len(getattr(fw, "received", []) or [])
         with self.h.server.jobs._cond:
             self.h.server.jobs._busy[b0.id] = "job-x"
         try:
@@ -430,52 +437,58 @@ class ConfigHttpTests(unittest.TestCase):
         code, body = self.h.call("GET", "/config")
         self.assertEqual(code, 200)
         b0 = [b for b in body["boards"] if b["mac"] == "7c:df:a1:a4:8f:00"][0]
-        self.assertEqual((b0["config"], b0["error"]), (None, "no_answer"))
+        self.assertEqual((b0["config"], b0["password_set"], b0["error"]),
+                         (None, None, "no_answer"))
 
-    def test_post_merges_unsets_and_keeps_the_password(self):
-        code, body = self.h.call("POST", "/config", {"build_defaults": {
-            "wifi_ssid": "HoneyPot", "wifi_password": PASSWORD, "ip": "dhcp"}})
-        self.assertEqual(code, 200, body)
-        self.assertEqual(body["build_defaults"]["wifi_ssid"], "HoneyPot")
-        self.assertEqual(body["build_defaults"]["ip"], "dhcp")
-        self.assertIs(body["build_defaults"]["password_set"], True)
-        self.assertNotIn(PASSWORD, json.dumps(body))
-        path = os.path.join(self.state, "build_defaults.json")
-        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
-        # password absent: unchanged; null: back to the Kconfig default
-        code, body = self.h.call("POST", "/config", {"build_defaults": {"ip": None,
-                                                                        "dns": ""}})
-        self.assertEqual(code, 200, body)
-        self.assertEqual(body["build_defaults"]["ip"], "192.168.125.20")
-        self.assertEqual(body["build_defaults"]["dns"], "")
-        self.assertIs(body["build_defaults"]["password_set"], True)
-        code, body = self.h.call("POST", "/config", {"build_defaults": {"wifi_password": None}})
-        self.assertIs(body["build_defaults"]["password_set"], False)
-        with open(path) as f:
-            self.assertEqual(json.load(f), {"wifi_ssid": "HoneyPot", "dns": ""})
-
-    def test_post_errors(self):
-        for body, msg in [({"build_defaults": {"ip": "1.2.3"}}, "ip: bad ip"),
-                          ({"build_defaults": {"wifi_password": "short"}},
-                           "wifi_password: password too short"),
-                          ({"build_defaults": {"mqtt_port": "1"}}, "mqtt_port: unknown key"),
-                          ({"build_defaults": {"ip": 5}}, "ip: expected a string"),
-                          ({"build_defaults": []}, "expected"),
-                          ({"other": 1}, "expected"),
-                          ({}, "expected")]:
+    def test_post_is_method_not_allowed(self):
+        for body in ({"build_defaults": {"ip": "dhcp"}}, {}, None):
             code, r = self.h.call("POST", "/config", body)
-            self.assertEqual(code, 400, (body, r))
-            self.assertEqual(r["error"], "bad_request")
-            self.assertTrue(r["message"].startswith(msg), (body, r))
+            self.assertEqual(code, 405, (body, r))
+            self.assertEqual((r["error"], r["code"]), ("method_not_allowed",
+                                                       "method_not_allowed"))
         self.assertFalse(os.path.exists(os.path.join(self.state, "build_defaults.json")))
+        # the connection still works afterwards
+        code, r = self.h.call("GET", "/config")
+        self.assertEqual(code, 200)
 
     def test_config_needs_the_token(self):
         self.h.close()
         self.h = Harness(token="t" * 20, state_dir=self.state)
         code, r = self.h.call("GET", "/config", headers={"X-Plugin-Token": "wrong"})
         self.assertEqual(code, 401)
+        code, r = self.h.call("POST", "/config", {}, headers={"X-Plugin-Token": "wrong"})
+        self.assertEqual(code, 401)
         code, r = self.h.call("GET", "/config")
         self.assertEqual(code, 200)
+
+
+class StoredSettingsTests(unittest.TestCase):
+    def setUp(self):
+        self.state = os.path.join(tempfile.mkdtemp(), "state")
+        self.st = dc.StoredSettings(self.state, KCONFIG)
+
+    def test_empty_is_kconfig(self):
+        self.assertEqual(self.st.saved(), {})
+        self.assertEqual(self.st.effective(), dc.kconfig_defaults(KCONFIG))
+
+    def test_store_needs_all_six_valid(self):
+        full = dict(dc.kconfig_defaults(KCONFIG), wifi_password=PASSWORD)
+        with self.assertRaisesRegex(ValueError, "^dns: missing"):
+            self.st.store({k: v for k, v in full.items() if k != "dns"})
+        with self.assertRaisesRegex(ValueError, "^ip: bad ip"):
+            self.st.store(dict(full, ip="1.2.3"))
+        self.assertFalse(os.path.exists(self.st.path))
+        self.st.store(full)
+        self.assertEqual(self.st.saved(), full)
+        self.assertEqual(stat.S_IMODE(os.stat(self.st.path).st_mode), 0o600)
+
+    def test_old_partial_build_defaults_file_still_reads(self):
+        """A build_defaults.json saved by the old POST /config (some keys only)."""
+        os.makedirs(self.state)
+        with open(self.st.path, "w") as f:
+            json.dump({"wifi_ssid": "HoneyPot", "ip": "bad"}, f)
+        eff = self.st.effective()
+        self.assertEqual((eff["wifi_ssid"], eff["ip"]), ("HoneyPot", "192.168.125.20"))
 
 
 class ActionsDocTests(unittest.TestCase):
