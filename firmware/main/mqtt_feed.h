@@ -14,9 +14,16 @@
  * Everything is retained, QoS 0. Every publish goes through the MT `mqtt`
  * directives (mt_control.c): `publish off` suppresses it, a `payload`
  * override replaces it, a `sequence` replaces temperature_c.
+ *
+ * Test builds only (CONFIG_MT_CONTROL): release builds have no broker and
+ * every call below is a no-op.
  */
 #ifndef MQTT_FEED_H_
 #define MQTT_FEED_H_
+
+#ifdef ESP_PLATFORM
+#include "sdkconfig.h"
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -25,6 +32,8 @@ extern "C" {
 #define MQTT_TOPIC_INFO   "mt/system/info"
 #define MQTT_TOPIC_TIME   "mt/system/time"
 #define MQTT_TOPIC_DEVICE "mt/device/"   /* + <mac> */
+
+#if !defined(ESP_PLATFORM) || CONFIG_MT_CONTROL
 
 /* Start the broker (CONFIG_SERVER_MQTT_PORT) and the 1 Hz ticker, and
  * publish the current state. Call from app_main after server_init() and
@@ -40,6 +49,13 @@ void mqtt_feed_device_changed(const char *mac);
 void mqtt_feed_republish(const char *topic); /* topic's override changed */
 void mqtt_feed_republish_devices(void);      /* `mqtt sequence normal` */
 void mqtt_feed_publish_all(void);            /* `mqtt publish on`, `clear` after a pause */
+
+#else /* release build: no live feed */
+
+static inline void mqtt_feed_start(void) {}
+static inline void mqtt_feed_device_changed(const char *mac) { (void)mac; }
+
+#endif
 
 #ifdef __cplusplus
 }

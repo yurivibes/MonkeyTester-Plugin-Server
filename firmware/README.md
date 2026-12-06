@@ -34,7 +34,9 @@ server side:
   ms, `0` until the first sync (`time_synced`).
 - **API**: `POST /report`, `GET /info.json` (with `"mqtt":<port>`), `GET /devices`,
   `GET /devices/<mac>`, `GET /devices/<mac>/history`, `DELETE /devices/<mac>`.
-- **MQTT live feed** (section 4a): a small built-in MQTT 3.1.1 broker on
+- **MQTT live feed** (section 4a; **`-test` builds only**, compiled with
+  `CONFIG_MT_CONTROL` — release firmware has no broker, no TXT `mqtt=` and no
+  `/info.json` `mqtt`): a small built-in MQTT 3.1.1 broker on
   TCP 1883 — no TLS, no auth, QoS 0, everything retained, at most 4 clients,
   client packets capped at 4 KiB, keep-alive enforced, `+`/`#` filters,
   clients' own publishes acknowledged and dropped. The server publishes
@@ -156,9 +158,9 @@ SERVER_FIRMWARE=$PWD/result-server ESP_PORT=/dev/ttyUSB0 nix run .#flash-c3-rele
 | `WIFI_STATIC_DNS` | `192.168.125.9` | DNS server with a static address; empty = the gateway (flake: `SERVER_STATIC_DNS`) |
 | `HTTP_PORT` | `80` | API port, advertised over mDNS (the protocol fixes 80) |
 | `SERVER_SNTP_SERVER` | `pool.ntp.org` | Time source |
-| `SERVER_TZ` | `UTC0` | POSIX TZ string for the `mt/system/time` display string |
-| `SERVER_MQTT_PORT` | `1883` | MQTT broker port (TXT `mqtt=`, `/info.json` `mqtt`) |
-| `SERVER_MQTT_MAX_CLIENTS` | `4` | Clients at once (1–8, ~10 KB heap each); more get CONNACK 3 |
+| `SERVER_TZ` | `UTC0` | POSIX TZ string for the `mt/system/time` display string (test builds) |
+| `SERVER_MQTT_PORT` | `1883` | MQTT broker port (TXT `mqtt=`, `/info.json` `mqtt`; test builds) |
+| `SERVER_MQTT_MAX_CLIENTS` | `4` | Clients at once (1–8, ~10 KB heap each); more get CONNACK 3 (test builds) |
 | `MT_CONTROL` | `n` | `@mt` serial test control (on in `-test` packages) |
 
 Flash layout: 4 MB, one 1.5 MB factory app partition, NVS at `0x9000`.

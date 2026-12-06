@@ -53,7 +53,8 @@
 
 #define MT_UART        CONFIG_ESP_CONSOLE_UART_NUM
 #define MT_PROTO       4
-#define MT_LINE_MAX    256  /* request line limit (without the newline) */
+#define MT_LINE_MAX    320  /* request line limit (without the newline): room for
+                             * `rule mqtt payload <63-byte topic> <200-byte body>` */
 #define MT_OUT_MAX     1024 /* reply line buffer (`config get` with long SSIDs) */
 #define MT_ID_MAX      16
 
@@ -191,7 +192,8 @@ static void mt_status_json(char *out, size_t max)
              "{\"proto\":%d,\"role\":\"server\",\"device\":\"%s\",\"mac\":\"%s\","
              "\"ip\":\"%s\",\"ssid\":\"%s\",\"rules\":%d,\"sensors\":%d,"
              "\"time_synced\":%s,\"wifi\":\"%s\",\"ip_mode\":\"%s\",\"mqtt\":\"%s\","
-             "\"mqtt_publish\":\"%s\",\"mqtt_port\":%u,\"mqtt_clients\":%d}",
+             "\"mqtt_publish\":\"%s\",\"mqtt_port\":%u,\"mqtt_clients\":%d,"
+             "\"mqtt_state\":\"%s\"}",
              MT_PROTO, server_device_name(), server_mac_str(), ip, ssid,
              mt_rule_count(), server_sensor_count(),
              server_time_synced() ? "true" : "false",
@@ -199,7 +201,8 @@ static void mt_status_json(char *out, size_t max)
              wifi_static_ip() ? "static" : "dhcp",
              mt_mqtt_off() ? "off" : "on",
              mt_mqtt_publish_on() ? "on" : "off",
-             (unsigned)mqtt_broker_port(), mqtt_broker_client_count());
+             (unsigned)mqtt_broker_port(), mqtt_broker_client_count(),
+             mqtt_broker_port() ? "listening" : "error: broker not running");
 }
 
 /* ─────────────────────────── directives ─────────────────────────── */

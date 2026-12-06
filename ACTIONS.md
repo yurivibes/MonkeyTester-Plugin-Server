@@ -225,7 +225,11 @@ request up to 120 s; a rule for `POST /report` replaces the real handler).
 
 Same lines on a hub board and on the fake server (firmware `docs/mt-control.md`,
 "MQTT"). `<topic>` is the **whole topic**: `mt/system/time`, `mt/system/info`
-or `mt/device/<mac>` — the same on the fake and on a board.
+or `mt/device/<mac>` — the same on the fake and on a board. On a board the
+broker (TCP 1883, TXT `mqtt=`) is part of the `-test` firmware
+(`nix build ./firmware#firmware-c3-release-test`, the one MT control needs
+anyway); its `mt/system/time` carries the board's SNTP clock once synced, and a
+`mqtt payload mt/system/time …` override goes out even while it is not.
 
 | Line | Effect |
 |---|---|

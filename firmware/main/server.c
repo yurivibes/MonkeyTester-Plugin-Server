@@ -8,7 +8,9 @@
  * eviction and factory reset. History is RAM only.
  *
  * Every registry change is passed on to the MQTT live feed
- * (mqtt_feed_device_changed) after the registry lock is released.
+ * (mqtt_feed_device_changed) after the registry lock is released. The feed
+ * exists in test builds only (CONFIG_MT_CONTROL); release builds compile
+ * those calls to no-ops.
  */
 
 #include "server.h"
@@ -74,9 +76,12 @@ static void on_time_sync(struct timeval *tv)
 
 void server_time_start(void)
 {
-    /* local time for mt/system/time (POSIX TZ string) */
+#if CONFIG_MT_CONTROL
+    /* local time for mt/system/time (POSIX TZ string; test builds only,
+     * like the MQTT live feed) */
     setenv("TZ", CONFIG_SERVER_TZ, 1);
     tzset();
+#endif
     esp_sntp_config_t cfg = ESP_NETIF_SNTP_DEFAULT_CONFIG(CONFIG_SERVER_SNTP_SERVER);
     cfg.sync_cb = on_time_sync;
     esp_err_t err = esp_netif_sntp_init(&cfg);
@@ -328,7 +333,11 @@ size_t server_info_json(char *buf, size_t cap)
         .ip          = ip,
         .time_synced = s_time_synced,
         .sensors     = server_sensor_count(),
+#if CONFIG_MT_CONTROL
         .mqtt_port   = mqtt_broker_port(),
+#else
+        .mqtt_port   = -1, /* no broker in release builds: no "mqtt" field */
+#endif
     };
     return server_json_info(&info, buf, cap);
 }
@@ -350,8 +359,10 @@ bool server_forget(const char *mac)
 
 esp_err_t server_factory_reset(void)
 {
+#if CONFIG_MT_CONTROL
     char macs[SERVER_MAX_SENSORS][SERVER_MAC_STR_LEN + 1];
     int n = server_sensor_list(macs, NULL, SERVER_MAX_SENSORS);
+#endif
     lock();
     server_registry_clear(&s_reg);
     nvs_handle_t h;
@@ -365,8 +376,10 @@ esp_err_t server_factory_reset(void)
     }
     unlock();
     ESP_LOGW(TAG, "factory reset: registry erased (%s)", esp_err_to_name(err));
+#if CONFIG_MT_CONTROL
     for (int i = 0; i < n; i++) {
         mqtt_feed_device_changed(macs[i]); /* clears the retained topics */
     }
+#endif
     return err;
 }

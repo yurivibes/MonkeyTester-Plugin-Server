@@ -420,6 +420,12 @@ static void test_mqtt_parse(void)
     l = ok("mqtt publish on ");
     CHECK(l.mqtt.on);
 
+    /* the TimeAppDemo test step, verbatim (spaces inside the JSON kept) */
+    l = ok("mqtt payload mt/system/time {\"time\":\"10:22 PM\"}");
+    CHECK_EQ_INT(l.kind, MT_LINE_MQTT);
+    CHECK_EQ_INT(l.mqtt.op, MT_MQTT_PAYLOAD);
+    CHECK_EQ_STR(l.mqtt.topic, "mt/system/time");
+    CHECK_EQ_STR(l.mqtt.body, "{\"time\":\"10:22 PM\"}");
     l = ok("mqtt payload mt/system/time {\"time\":\"10:22PM\"}");
     CHECK_EQ_INT(l.mqtt.op, MT_MQTT_PAYLOAD);
     CHECK_EQ_STR(l.mqtt.topic, "mt/system/time");
@@ -449,9 +455,11 @@ static void test_mqtt_parse(void)
     CHECK_EQ_INT(l.mqtt.op, MT_MQTT_SEQUENCE_NORMAL);
 
     CHECK_EQ_STR(bad("mqtt"), "expected mqtt on|off, publish, payload or sequence");
+    /* messages as fake_hub.py's _mqtt_directive */
     CHECK_EQ_STR(bad("mqtt maybe"),
-                 "unknown mqtt directive (on, off, publish, payload or sequence)");
-    CHECK_EQ_STR(bad("mqtt off now"), "unexpected text after on/off");
+                 "unknown mqtt directive 'maybe' (on, off, publish, payload or sequence)");
+    CHECK_EQ_STR(bad("mqtt off now"),
+                 "unknown mqtt directive 'off' (on, off, publish, payload or sequence)");
     CHECK_EQ_STR(bad("mqtt publish"), "expected mqtt publish on|off");
     CHECK_EQ_STR(bad("mqtt publish maybe"), "expected mqtt publish on|off");
     CHECK_EQ_STR(bad("mqtt publish on now"), "expected mqtt publish on|off");
@@ -460,15 +468,21 @@ static void test_mqtt_parse(void)
                  "expected mqtt payload <topic> <body>|empty|normal");
     CHECK_EQ_STR(bad("mqtt payload mt/system/time   "),
                  "expected mqtt payload <topic> <body>|empty|normal");
-    const char *bad_topic = "bad topic: write the whole topic, mt/system/time, "
-                            "mt/system/info or mt/device/<mac> (mac lower case with colons)";
-    CHECK_EQ_STR(bad("mqtt payload system/time {}"), bad_topic);       /* no mt/ root */
-    CHECK_EQ_STR(bad("mqtt payload ts/system/time {}"), bad_topic);
-    CHECK_EQ_STR(bad("mqtt payload mt/system/other {}"), bad_topic);
-    CHECK_EQ_STR(bad("mqtt payload mt/device/7C:DF:A1:A4:8F:44 {}"), bad_topic); /* upper */
-    CHECK_EQ_STR(bad("mqtt payload mt/device/7cdfa1a48f44 {}"), bad_topic);
-    CHECK_EQ_STR(bad("mqtt payload mt/device/7c:df:a1:a4:8f:44/x {}"), bad_topic);
-    CHECK_EQ_STR(bad("mqtt payload mt/# {}"), bad_topic);
+#define BAD_TOPIC(t) "bad topic '" t "': write the whole topic, mt/system/time, " \
+                     "mt/system/info or mt/device/<mac> (mac lower case with colons)"
+    CHECK_EQ_STR(bad("mqtt payload system/time {}"), BAD_TOPIC("system/time")); /* no mt/ */
+    CHECK_EQ_STR(bad("mqtt payload ts/system/time {}"), BAD_TOPIC("ts/system/time"));
+    CHECK_EQ_STR(bad("mqtt payload mt/system/other {}"), BAD_TOPIC("mt/system/other"));
+    CHECK_EQ_STR(bad("mqtt payload mt/device/7C:DF:A1:A4:8F:44 {}"),
+                 BAD_TOPIC("mt/device/7C:DF:A1:A4:8F:44")); /* upper case */
+    CHECK_EQ_STR(bad("mqtt payload mt/device/7cdfa1a48f44 {}"),
+                 BAD_TOPIC("mt/device/7cdfa1a48f44"));
+    CHECK_EQ_STR(bad("mqtt payload mt/device/7c:df:a1:a4:8f:44/x {}"),
+                 BAD_TOPIC("mt/device/7c:df:a1:a4:8f:44/x"));
+    CHECK_EQ_STR(bad("mqtt payload mt/# {}"), BAD_TOPIC("mt/#"));
+    /* a bad topic without a body: the missing body is reported first */
+    CHECK_EQ_STR(bad("mqtt payload nope"), "expected mqtt payload <topic> <body>|empty|normal");
+#undef BAD_TOPIC
     char line[300];
     snprintf(line, sizeof(line), "mqtt payload mt/device/%064d {}", 0);
     CHECK_EQ_STR(bad(line), "topic too long (max 63)");

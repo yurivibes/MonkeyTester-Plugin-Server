@@ -401,6 +401,10 @@ static void test_json(void)
     info.mqtt_port = 0; /* broker not running */
     server_json_info(&info, s_buf, SERVER_JSON_INFO_MAX);
     CHECK(strstr(s_buf, ",\"mqtt\":0}") != NULL);
+    info.mqtt_port = -1; /* release build: no broker, no field */
+    server_json_info(&info, s_buf, SERVER_JSON_INFO_MAX);
+    CHECK(strstr(s_buf, "mqtt") == NULL);
+    CHECK(strstr(s_buf, ",\"sensors\":2}") != NULL);
 
     /* mt/system/time (server-protocol.md 4a): 12 h, no leading zero, no space */
     char clk[16];

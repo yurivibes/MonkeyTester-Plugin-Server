@@ -5,7 +5,10 @@
  * raw MQTT 3.1.1 clients: CONNECT/CONNACK, the client cap, retained
  * messages and their clearing, `+` / `#` filters, live delivery, PINGREQ,
  * QoS 1/2 acknowledgements for (dropped) client publishes, UNSUBSCRIBE,
- * `mqtt off` / on, drop on Wi-Fi off, the 4 KiB packet cap, keep-alive.
+ * `mqtt off` / on, drop on Wi-Fi off, the 4 KiB packet cap, keep-alive,
+ * and the `mqtt payload` directives end to end: rule line -> mt_rules
+ * table -> mt_mqtt_select (what mqtt_feed.c publishes) -> broker ->
+ * subscriber (override, empty, normal, publish off; the TimeAppDemo step).
  *
  *   test/host/run.sh
  */
@@ -21,6 +24,7 @@
 
 #include "mqtt_broker.h"
 #include "mqtt_codec.h"
+#include "mt_rules.h"
 
 static int s_checks = 0;
 static int s_failures = 0;
@@ -404,6 +408,112 @@ static void test_protocol_errors(void)
     CHECK_EQ_INT(wait_clients(0), 0);
 }
 
+/* ─────────────── directives end to end (mqtt_feed.c's out()) ─────────────── */
+
+static mt_rules_t s_table;
+static bool       s_publish_on = true;
+static const mt_vars_t s_vars = { "tsserver-1a2b3c", "aa:bb:cc:1a:2b:3c", "192.168.130.20", 42 };
+
+/* A `rule` line as mt_control.c applies it (payload / normal / publish). */
+static bool apply(const char *line)
+{
+    mt_line_t l;
+    const char *err = NULL;
+    if (!mt_rule_parse(line, &l, &err) || l.kind != MT_LINE_MQTT) {
+        printf("rule rejected: %s: %s\n", line, err ? err : "?");
+        return false;
+    }
+    switch (l.mqtt.op) {
+    case MT_MQTT_PAYLOAD:
+        return mt_mqtt_payload_set(&s_table, l.mqtt.topic, l.mqtt.body, &err);
+    case MT_MQTT_PAYLOAD_NORMAL:
+        mt_mqtt_payload_remove(&s_table, l.mqtt.topic);
+        return true;
+    case MT_MQTT_PUBLISH:
+        s_publish_on = l.mqtt.on;
+        return true;
+    default:
+        return true;
+    }
+}
+
+/* The feed publishing topic with its real payload ("" = none). */
+static void feed_out(const char *topic, const char *real)
+{
+    const mt_mqtt_payload_t *o = mt_mqtt_payload_find(&s_table, topic);
+    char buf[512];
+    const char *p;
+    size_t n;
+    if (mt_mqtt_select(s_publish_on, o ? o->body : NULL, real, strlen(real), &s_vars,
+                       buf, sizeof(buf), &p, &n)) {
+        mqtt_broker_publish(topic, p, n);
+    }
+}
+
+static void test_directives(void)
+{
+    mt_rules_clear(&s_table);
+    /* unsynced clock: no real time payload, the retained topic is empty */
+    feed_out("mt/system/time", "");
+
+    int fd;
+    CHECK_EQ_INT(connect_client(&fd, "TimeAppDemo", 60), MQTT_CONNACK_ACCEPTED);
+    const char *f[] = { "mt/system/time" };
+    pkt_t pk;
+    CHECK_EQ_INT(subscribe(fd, false, 1, f, 1, &pk), 1);
+    CHECK_EQ_INT(pk.type, MQTT_SUBACK);
+    CHECK_EQ_INT(read_pkt(fd, &pk, 200), -1); /* nothing retained yet */
+
+    /* the run-357 step: override while time_synced is false */
+    CHECK(apply("mqtt payload mt/system/time {\"time\":\"10:22 PM\"}"));
+    feed_out("mt/system/time", "");
+    CHECK_EQ_INT(read_pkt(fd, &pk, 1000), 1);
+    CHECK(pub_is(&pk, "mt/system/time", "{\"time\":\"10:22 PM\"}", 0));
+    /* the next tick (real time now synced) still sends the override */
+    feed_out("mt/system/time", "{\"time\":\"3:04PM\"}");
+    CHECK_EQ_INT(read_pkt(fd, &pk, 1000), 1);
+    CHECK(pub_is(&pk, "mt/system/time", "{\"time\":\"10:22 PM\"}", 0));
+
+    /* a late subscriber gets it retained */
+    int fd2;
+    CHECK_EQ_INT(connect_client(&fd2, "late", 60), MQTT_CONNACK_ACCEPTED);
+    CHECK_EQ_INT(subscribe(fd2, false, 2, f, 1, &pk), 1);
+    CHECK_EQ_INT(read_pkt(fd2, &pk, 1000), 1);
+    CHECK(pub_is(&pk, "mt/system/time", "{\"time\":\"10:22 PM\"}", 1));
+    close(fd2);
+
+    /* placeholders are filled */
+    CHECK(apply("mqtt payload mt/system/time {\"ip\":\"{ip}\",\"ts\":{ts_ms}}"));
+    feed_out("mt/system/time", "");
+    CHECK_EQ_INT(read_pkt(fd, &pk, 1000), 1);
+    CHECK(pub_is(&pk, "mt/system/time", "{\"ip\":\"192.168.130.20\",\"ts\":42}", 0));
+
+    /* empty: a zero-byte payload, which clears the retained message */
+    CHECK(apply("mqtt payload mt/system/time empty"));
+    feed_out("mt/system/time", "{\"time\":\"3:04PM\"}");
+    CHECK_EQ_INT(read_pkt(fd, &pk, 1000), 1);
+    CHECK(pub_is(&pk, "mt/system/time", "", 0));
+    char topics[MQTT_BROKER_RETAINED_MAX][MQTT_BROKER_TOPIC_MAX];
+    int nret = mqtt_broker_retained_topics(topics, MQTT_BROKER_RETAINED_MAX);
+    for (int i = 0; i < nret; i++) {
+        CHECK(strcmp(topics[i], "mt/system/time") != 0);
+    }
+
+    /* publish off: nothing goes out; on again: the real payload */
+    CHECK(apply("mqtt payload mt/system/time normal"));
+    CHECK(apply("mqtt publish off"));
+    feed_out("mt/system/time", "{\"time\":\"3:04PM\"}");
+    CHECK_EQ_INT(read_pkt(fd, &pk, 200), -1);
+    CHECK(apply("mqtt publish on"));
+    /* normal: the real payload again */
+    feed_out("mt/system/time", "{\"time\":\"3:05PM\"}");
+    CHECK_EQ_INT(read_pkt(fd, &pk, 1000), 1);
+    CHECK(pub_is(&pk, "mt/system/time", "{\"time\":\"3:05PM\"}", 0));
+
+    close(fd);
+    CHECK_EQ_INT(wait_clients(0), 0);
+}
+
 int main(void)
 {
     s_port = (uint16_t)(20000 + getpid() % 20000);
@@ -415,6 +525,7 @@ int main(void)
     test_retained_and_filters();
     test_cap_and_off();
     test_protocol_errors();
+    test_directives();
 
     printf("%s: %d checks, %d failures (broker on 127.0.0.1:%u)\n",
            s_failures ? "FAILED" : "OK", s_checks, s_failures, s_port);

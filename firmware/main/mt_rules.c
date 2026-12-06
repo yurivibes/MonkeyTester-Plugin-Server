@@ -220,7 +220,21 @@ static bool parse_on_off_only(const char **pp, bool *on, const char *expected,
     return true;
 }
 
-/* The words after "mqtt". */
+/* Error messages that name a word of the line (like fake_hub.py's, which
+ * quote it with Python's repr). The parser runs on one task (mt_control)
+ * and in the host tests, so one static buffer is enough. */
+static char s_err[200];
+
+static const char *err_unknown_mqtt(const char *word)
+{
+    snprintf(s_err, sizeof(s_err),
+             "unknown mqtt directive '%.24s' (on, off, publish, payload or sequence)", word);
+    return s_err;
+}
+
+/* The words after "mqtt". Grammar and messages mirror fake_hub.py
+ * (_mqtt_directive, _relative_topic) so a test line behaves the same on
+ * the fake server and on a board. */
 static bool parse_mqtt(const char *p, mt_mqtt_line_t *m, const char **err)
 {
     char tok[MT_TOPIC_MAX];
@@ -231,7 +245,7 @@ static bool parse_mqtt(const char *p, mt_mqtt_line_t *m, const char **err)
     }
     if (strcmp(tok, "on") == 0 || strcmp(tok, "off") == 0) {
         if (*skip_ws(p) != '\0') {
-            *err = "unexpected text after on/off";
+            *err = err_unknown_mqtt(tok); /* `mqtt on <more>`: as the fake */
             return false;
         }
         m->op = MT_MQTT_ON;
@@ -255,7 +269,12 @@ static bool parse_mqtt(const char *p, mt_mqtt_line_t *m, const char **err)
     }
     if (strcmp(tok, "payload") == 0) {
         n = next_tok(&p, tok, sizeof(tok));
-        if (n == 0) {
+        const char *body = skip_ws(p);
+        size_t blen = strlen(body);
+        while (blen > 0 && is_ws(body[blen - 1])) {
+            blen--;
+        }
+        if (n == 0 || blen == 0) {
             *err = "expected mqtt payload <topic> <body>|empty|normal";
             return false;
         }
@@ -264,20 +283,13 @@ static bool parse_mqtt(const char *p, mt_mqtt_line_t *m, const char **err)
             return false;
         }
         if (!mt_mqtt_topic_valid(tok)) {
-            *err = "bad topic: write the whole topic, mt/system/time, "
-                   "mt/system/info or mt/device/<mac> (mac lower case with colons)";
+            snprintf(s_err, sizeof(s_err),
+                     "bad topic '%s': write the whole topic, mt/system/time, "
+                     "mt/system/info or mt/device/<mac> (mac lower case with colons)", tok);
+            *err = s_err;
             return false;
         }
         memcpy(m->topic, tok, n + 1);
-        const char *body = skip_ws(p);
-        size_t blen = strlen(body);
-        while (blen > 0 && is_ws(body[blen - 1])) {
-            blen--;
-        }
-        if (blen == 0) {
-            *err = "expected mqtt payload <topic> <body>|empty|normal";
-            return false;
-        }
         if (blen == 6 && strncmp(body, "normal", 6) == 0) {
             m->op = MT_MQTT_PAYLOAD_NORMAL;
             return true;
@@ -295,7 +307,7 @@ static bool parse_mqtt(const char *p, mt_mqtt_line_t *m, const char **err)
         m->body[blen] = '\0';
         return true;
     }
-    *err = "unknown mqtt directive (on, off, publish, payload or sequence)";
+    *err = err_unknown_mqtt(tok);
     return false;
 }
 
@@ -606,6 +618,23 @@ size_t mt_body_expand(const char *body, const mt_vars_t *v,
     }
     out[o] = '\0';
     return o;
+}
+
+bool mt_mqtt_select(bool publish_on, const char *override,
+                    const char *real, size_t real_len, const mt_vars_t *vars,
+                    char *buf, size_t cap, const char **out, size_t *out_len)
+{
+    if (!publish_on) {
+        return false;
+    }
+    if (override != NULL) {
+        *out_len = mt_body_expand(override, vars, buf, cap);
+        *out = buf;
+        return true;
+    }
+    *out = real != NULL ? real : "";
+    *out_len = real != NULL ? real_len : 0;
+    return true;
 }
 
 const char *mt_body_content_type(const char *body)

@@ -188,6 +188,15 @@ typedef struct {
 size_t mt_body_expand(const char *body, const mt_vars_t *v,
                       char *out, size_t cap);
 
+/* What the server publishes on an MQTT topic now (fake_hub.py _republish):
+ * false = nothing (`mqtt publish off`). Otherwise *out / *out_len is the
+ * payload: the topic's `mqtt payload` override (override != NULL; ""
+ * = `empty`, a zero-byte payload) with {device} {mac} {ip} {ts_ms}
+ * expanded into buf (capacity cap), else the real payload. */
+bool mt_mqtt_select(bool publish_on, const char *override,
+                    const char *real, size_t real_len, const mt_vars_t *vars,
+                    char *buf, size_t cap, const char **out, size_t *out_len);
+
 /* "application/json" if body starts with '{' or '[', else "text/plain". */
 const char *mt_body_content_type(const char *body);
 

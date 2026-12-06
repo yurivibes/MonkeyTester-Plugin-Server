@@ -58,25 +58,28 @@ static void unlock(void) { xSemaphoreGiveRecursive(s_lock); }
  * the override when there is one, else the real payload. */
 static void out(const char *topic, const char *real, size_t real_len)
 {
-    if (!mt_mqtt_publish_on()) {
-        return;
-    }
     char body[MT_RULE_BODY_MAX + 1];
-    if (mt_mqtt_override(topic, body)) {
-        char ip[16];
+    bool has = mt_mqtt_override(topic, body);
+    char ip[16] = "";
+    if (has) {
         wifi_get_sta_ip(ip, sizeof(ip));
-        mt_vars_t vars = {
-            .device = server_device_name(),
-            .mac    = server_mac_str(),
-            .ip     = ip,
-            .ts_ms  = (long long)server_now().epoch_ms,
-        };
-        static char expanded[OVERRIDE_OUT_MAX]; /* under s_lock */
-        size_t n = mt_body_expand(body, &vars, expanded, sizeof(expanded));
-        mqtt_broker_publish(topic, expanded, n);
-        return;
     }
-    mqtt_broker_publish(topic, real, real_len);
+    mt_vars_t vars = {
+        .device = server_device_name(),
+        .mac    = server_mac_str(),
+        .ip     = ip,
+        .ts_ms  = (long long)server_now().epoch_ms,
+    };
+    static char expanded[OVERRIDE_OUT_MAX]; /* under s_lock */
+    const char *p;
+    size_t n;
+    /* mt_rules.c (host-tested): publish off -> nothing, override, else real.
+     * An override goes out whatever the clock says (time_synced false
+     * included), like the fake server's. */
+    if (mt_mqtt_select(mt_mqtt_publish_on(), has ? body : NULL, real, real_len,
+                       &vars, expanded, sizeof(expanded), &p, &n)) {
+        mqtt_broker_publish(topic, p, n);
+    }
 }
 
 /* ─────────────────────────── topics (lock held) ─────────────────────────── */

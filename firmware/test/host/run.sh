@@ -10,7 +10,8 @@
 #   mqtt_codec  the broker's MQTT 3.1.1 framing, parsing, builders and
 #             topic filters (main/mqtt_codec.c)
 #   mqtt_broker the real broker (main/mqtt_broker.c) on loopback TCP, with
-#             FreeRTOS/lwIP/esp_log replaced by POSIX shims (test/host/shim)
+#             FreeRTOS/lwIP/esp_log replaced by POSIX shims (test/host/shim),
+#             and the `mqtt payload` directives end to end (mt_rules.c)
 #
 #   test/host/run.sh          (also: nix flake check / nix build .#host-tests)
 #
@@ -44,7 +45,8 @@ fi
     -o "$OUT/test_mqtt_codec"
 
 "$CC" "${CFLAGS[@]}" -D_DEFAULT_SOURCE -pthread -I"$PWD/shim" -I"$REPO_ROOT/main" \
-    "$REPO_ROOT/main/mqtt_broker.c" "$REPO_ROOT/main/mqtt_codec.c" test_mqtt_broker.c \
+    "$REPO_ROOT/main/mqtt_broker.c" "$REPO_ROOT/main/mqtt_codec.c" \
+    "$REPO_ROOT/main/mt_rules.c" test_mqtt_broker.c \
     -o "$OUT/test_mqtt_broker"
 
 "$OUT/test_server_core"

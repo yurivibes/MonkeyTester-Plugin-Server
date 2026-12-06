@@ -119,7 +119,8 @@ All responses are `application/json`. CORS is not needed (native app).
 
 The app uses it to check a configured server address ("is this a server?").
 `mqtt` is the broker port, the same value as the mDNS TXT record (0 when the
-broker is not running).
+broker is not running). Firmware without the broker (release builds, see 4a)
+leaves the field out.
 
 ### `GET /devices`
 
@@ -157,6 +158,11 @@ sensor that is still running re-registers on its next report; the app removes
 it from its own list as well and simply ignores macs it does not track.
 
 ## 4a. Live feed over MQTT (time + temperatures)
+
+> **Firmware status:** the broker and live feed are built into the **test
+> firmware only** (`…-test` flake packages, `CONFIG_MT_CONTROL=y`), together
+> with the MT `mqtt …` directives that steer it (mt-control.md). Release
+> firmware has no broker: no TXT `mqtt=`, no `/info.json` `mqtt` field.
 
 The server runs an **MQTT broker** (a small built-in MQTT 3.1.1 broker in the
 firmware, `main/mqtt_broker.c`: QoS 0, retained messages, packets from a

@@ -199,7 +199,8 @@ typedef struct {
     const char *ip;
     bool        time_synced;
     int         sensors;
-    int         mqtt_port;   /* broker port, 0 = broker not running */
+    int         mqtt_port;   /* broker port, 0 = broker not running,
+                                -1 = no broker in this build (no field) */
 } server_info_t;
 
 size_t server_json_info(const server_info_t *info, char *buf, size_t cap);

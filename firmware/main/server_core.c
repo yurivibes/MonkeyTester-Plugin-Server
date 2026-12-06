@@ -962,8 +962,10 @@ size_t server_json_info(const server_info_t *info, char *buf, size_t cap)
     jw_raw(&w, info->time_synced ? ",\"time_synced\":true,\"sensors\":"
                                  : ",\"time_synced\":false,\"sensors\":");
     jw_fmt_ll(&w, info->sensors);
-    jw_raw(&w, ",\"mqtt\":");
-    jw_fmt_ll(&w, info->mqtt_port);
+    if (info->mqtt_port >= 0) {  /* -1: release build, no broker, no field */
+        jw_raw(&w, ",\"mqtt\":");
+        jw_fmt_ll(&w, info->mqtt_port);
+    }
     jw_raw(&w, "}");
     return jw_done(&w);
 }
