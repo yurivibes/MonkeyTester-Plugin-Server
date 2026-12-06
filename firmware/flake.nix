@@ -21,7 +21,7 @@
 #   SERVER_FIRMWARE=./result-server nix run .#flash-c3-release-test   (flash an --impure build)
 #   nix run .#monitor
 #
-# Host unit tests (registry, history, JSON, MT rules):
+# Host unit tests (registry, history, JSON, MT rules, MQTT codec + broker):
 #   nix build .#host-tests            (or test/host/run.sh; also in `nix flake check`)
 
 {
@@ -147,7 +147,10 @@
               [ -z "$SERVER_STATIC_NETMASK" ] || printf 'CONFIG_WIFI_STATIC_NETMASK="%s"\n' "$(kesc "$SERVER_STATIC_NETMASK")" >> sdkconfig
               [ -z "$SERVER_STATIC_GATEWAY" ] || printf 'CONFIG_WIFI_STATIC_GATEWAY="%s"\n' "$(kesc "$SERVER_STATIC_GATEWAY")" >> sdkconfig
               [ -z "$SERVER_STATIC_DNS" ] || printf 'CONFIG_WIFI_STATIC_DNS="%s"\n' "$(kesc "$SERVER_STATIC_DNS")" >> sdkconfig
-              ${if testMode then "echo 'CONFIG_MT_CONTROL=y' >> sdkconfig" else ""}
+              # Test builds: MT control + the MQTT broker (listen + 2 loopback
+              # wake sockets + up to 8 clients + 2 pending connections on top
+              # of httpd's 10 sockets).
+              ${if testMode then "echo 'CONFIG_MT_CONTROL=y' >> sdkconfig; echo 'CONFIG_LWIP_MAX_SOCKETS=24' >> sdkconfig" else ""}
               idf.py build
 
               mkdir $out

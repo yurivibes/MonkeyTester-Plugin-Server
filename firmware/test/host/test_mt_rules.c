@@ -129,8 +129,9 @@ static void test_directives(void)
     CHECK(l.on);
     l = ok("wifi on  ");
     CHECK(l.on);
-    /* The server has no MQTT client: mqtt is not a directive here. */
-    CHECK_EQ_STR(bad("mqtt off"), "expected GET, POST, DELETE, ANY or wifi");
+    /* The sensor's directives are not the server's. */
+    CHECK_EQ_STR(bad("report off"), "expected GET, POST, DELETE, ANY, wifi or mqtt");
+    CHECK_EQ_STR(bad("temp 21.5"), "expected GET, POST, DELETE, ANY, wifi or mqtt");
 
     CHECK_EQ_STR(bad("wifi"), "expected on or off");
     CHECK_EQ_STR(bad("wifi maybe"), "expected on or off");
@@ -141,8 +142,8 @@ static void test_errors(void)
 {
     CHECK_EQ_STR(bad(""), "empty rule");
     CHECK_EQ_STR(bad("   "), "empty rule");
-    CHECK_EQ_STR(bad("PUT /a -> 200"), "expected GET, POST, DELETE, ANY or wifi");
-    CHECK_EQ_STR(bad("get /a -> 200"), "expected GET, POST, DELETE, ANY or wifi");
+    CHECK_EQ_STR(bad("PUT /a -> 200"), "expected GET, POST, DELETE, ANY, wifi or mqtt");
+    CHECK_EQ_STR(bad("get /a -> 200"), "expected GET, POST, DELETE, ANY, wifi or mqtt");
     CHECK_EQ_STR(bad("GET"), "missing path");
     CHECK_EQ_STR(bad("GET a -> 200"), "bad path (must start with /, no query)");
     CHECK_EQ_STR(bad("GET /a?b=1 -> 200"), "bad path (must start with /, no query)");
@@ -403,6 +404,182 @@ static void test_server(void)
     CHECK_EQ_STR(mt_status_line(507, buf, sizeof(buf)), "507 Insufficient Storage");
 }
 
+/* docs/mt-control.md "MQTT": the broker directives. */
+static void test_mqtt_parse(void)
+{
+    mt_line_t l = ok("mqtt off");
+    CHECK_EQ_INT(l.kind, MT_LINE_MQTT);
+    CHECK_EQ_INT(l.mqtt.op, MT_MQTT_ON);
+    CHECK(!l.mqtt.on);
+    l = ok("mqtt on");
+    CHECK_EQ_INT(l.mqtt.op, MT_MQTT_ON);
+    CHECK(l.mqtt.on);
+    l = ok("mqtt publish off");
+    CHECK_EQ_INT(l.mqtt.op, MT_MQTT_PUBLISH);
+    CHECK(!l.mqtt.on);
+    l = ok("mqtt publish on ");
+    CHECK(l.mqtt.on);
+
+    /* the TimeAppDemo test step, verbatim (spaces inside the JSON kept) */
+    l = ok("mqtt payload mt/system/time {\"time\":\"10:22 PM\"}");
+    CHECK_EQ_INT(l.kind, MT_LINE_MQTT);
+    CHECK_EQ_INT(l.mqtt.op, MT_MQTT_PAYLOAD);
+    CHECK_EQ_STR(l.mqtt.topic, "mt/system/time");
+    CHECK_EQ_STR(l.mqtt.body, "{\"time\":\"10:22 PM\"}");
+    l = ok("mqtt payload mt/system/time {\"time\":\"10:22PM\"}");
+    CHECK_EQ_INT(l.mqtt.op, MT_MQTT_PAYLOAD);
+    CHECK_EQ_STR(l.mqtt.topic, "mt/system/time");
+    CHECK_EQ_STR(l.mqtt.body, "{\"time\":\"10:22PM\"}");
+    /* the rest of the line, as-is (inner spaces kept, ends trimmed) */
+    l = ok("mqtt payload mt/system/info   not { json  at all  ");
+    CHECK_EQ_STR(l.mqtt.body, "not { json  at all");
+    l = ok("mqtt payload mt/device/7c:df:a1:a4:8f:44 {\"mac\":\"{mac}\",\"ts\":{ts_ms}}");
+    CHECK_EQ_STR(l.mqtt.topic, "mt/device/7c:df:a1:a4:8f:44");
+    CHECK_EQ_STR(l.mqtt.body, "{\"mac\":\"{mac}\",\"ts\":{ts_ms}}");
+    l = ok("mqtt payload mt/system/time empty");
+    CHECK_EQ_INT(l.mqtt.op, MT_MQTT_PAYLOAD);
+    CHECK_EQ_STR(l.mqtt.body, "");
+    l = ok("mqtt payload mt/system/time normal");
+    CHECK_EQ_INT(l.mqtt.op, MT_MQTT_PAYLOAD_NORMAL);
+    CHECK_EQ_STR(l.mqtt.topic, "mt/system/time");
+    /* "empty"/"normal" only as the whole body */
+    l = ok("mqtt payload mt/system/time empty please");
+    CHECK_EQ_STR(l.mqtt.body, "empty please");
+
+    l = ok("mqtt sequence 20 21.5 -3");
+    CHECK_EQ_INT(l.mqtt.op, MT_MQTT_SEQUENCE);
+    CHECK_EQ_INT(l.mqtt.seq_n, 3);
+    CHECK(l.mqtt.seq[1] == 21.5f);
+    CHECK(l.mqtt.seq[2] == -3.0f);
+    l = ok("mqtt sequence normal");
+    CHECK_EQ_INT(l.mqtt.op, MT_MQTT_SEQUENCE_NORMAL);
+
+    CHECK_EQ_STR(bad("mqtt"), "expected mqtt on|off, publish, payload or sequence");
+    /* messages as fake_hub.py's _mqtt_directive */
+    CHECK_EQ_STR(bad("mqtt maybe"),
+                 "unknown mqtt directive 'maybe' (on, off, publish, payload or sequence)");
+    CHECK_EQ_STR(bad("mqtt off now"),
+                 "unknown mqtt directive 'off' (on, off, publish, payload or sequence)");
+    CHECK_EQ_STR(bad("mqtt publish"), "expected mqtt publish on|off");
+    CHECK_EQ_STR(bad("mqtt publish maybe"), "expected mqtt publish on|off");
+    CHECK_EQ_STR(bad("mqtt publish on now"), "expected mqtt publish on|off");
+    CHECK_EQ_STR(bad("mqtt payload"), "expected mqtt payload <topic> <body>|empty|normal");
+    CHECK_EQ_STR(bad("mqtt payload mt/system/time"),
+                 "expected mqtt payload <topic> <body>|empty|normal");
+    CHECK_EQ_STR(bad("mqtt payload mt/system/time   "),
+                 "expected mqtt payload <topic> <body>|empty|normal");
+#define BAD_TOPIC(t) "bad topic '" t "': write the whole topic, mt/system/time, " \
+                     "mt/system/info or mt/device/<mac> (mac lower case with colons)"
+    CHECK_EQ_STR(bad("mqtt payload system/time {}"), BAD_TOPIC("system/time")); /* no mt/ */
+    CHECK_EQ_STR(bad("mqtt payload ts/system/time {}"), BAD_TOPIC("ts/system/time"));
+    CHECK_EQ_STR(bad("mqtt payload mt/system/other {}"), BAD_TOPIC("mt/system/other"));
+    CHECK_EQ_STR(bad("mqtt payload mt/device/7C:DF:A1:A4:8F:44 {}"),
+                 BAD_TOPIC("mt/device/7C:DF:A1:A4:8F:44")); /* upper case */
+    CHECK_EQ_STR(bad("mqtt payload mt/device/7cdfa1a48f44 {}"),
+                 BAD_TOPIC("mt/device/7cdfa1a48f44"));
+    CHECK_EQ_STR(bad("mqtt payload mt/device/7c:df:a1:a4:8f:44/x {}"),
+                 BAD_TOPIC("mt/device/7c:df:a1:a4:8f:44/x"));
+    CHECK_EQ_STR(bad("mqtt payload mt/# {}"), BAD_TOPIC("mt/#"));
+    /* a bad topic without a body: the missing body is reported first */
+    CHECK_EQ_STR(bad("mqtt payload nope"), "expected mqtt payload <topic> <body>|empty|normal");
+#undef BAD_TOPIC
+    char line[300];
+    snprintf(line, sizeof(line), "mqtt payload mt/device/%064d {}", 0);
+    CHECK_EQ_STR(bad(line), "topic too long (max 63)");
+    char body[202];
+    memset(body, 'x', 201);
+    body[201] = '\0';
+    snprintf(line, sizeof(line), "mqtt payload mt/system/info %s", body);
+    CHECK_EQ_STR(bad(line), "payload too long (max 200 bytes)");
+    body[200] = '\0';
+    snprintf(line, sizeof(line), "mqtt payload mt/system/info %s", body);
+    l = ok(line);
+    CHECK_EQ_INT(strlen(l.mqtt.body), 200);
+
+    CHECK_EQ_STR(bad("mqtt sequence"), "missing sequence values");
+    CHECK_EQ_STR(bad("mqtt sequence 1 2 3 4 5 6 7 8 9"), "too many sequence values (max 8)");
+    CHECK_EQ_STR(bad("mqtt sequence 126"), "bad sequence value (number, -55 to 125)");
+    CHECK_EQ_STR(bad("mqtt sequence 20 abc"), "bad sequence value (number, -55 to 125)");
+    CHECK_EQ_STR(bad("mqtt sequence normal 20"), "bad sequence value (number, -55 to 125)");
+
+    CHECK(mt_mqtt_topic_valid("mt/system/time"));
+    CHECK(mt_mqtt_topic_valid("mt/system/info"));
+    CHECK(mt_mqtt_topic_valid("mt/device/00:11:22:aa:bb:ff"));
+    CHECK(!mt_mqtt_topic_valid("mt/device/00:11:22:aa:bb:fg"));
+    CHECK(!mt_mqtt_topic_valid("mt/device/"));
+    CHECK(!mt_mqtt_topic_valid(""));
+}
+
+/* MQTT overrides share the 16-rule budget with HTTP rules. */
+static void test_mqtt_table(void)
+{
+    static mt_rules_t t;
+    const char *err = NULL;
+    mt_rules_clear(&t);
+    CHECK_EQ_INT(mt_rules_count(&t), 0);
+
+    CHECK(mt_mqtt_payload_set(&t, "mt/system/time", "{\"time\":\"10:22PM\"}", &err));
+    CHECK(mt_mqtt_payload_set(&t, "mt/system/info", "", &err));
+    CHECK_EQ_INT(mt_rules_count(&t), 2);
+    /* same topic replaces */
+    CHECK(mt_mqtt_payload_set(&t, "mt/system/time", "", &err));
+    CHECK_EQ_INT(mt_rules_count(&t), 2);
+    CHECK_EQ_STR(mt_mqtt_payload_find(&t, "mt/system/time")->body, "");
+    CHECK(mt_mqtt_payload_find(&t, "mt/device/00:11:22:33:44:55") == NULL);
+
+    float v[3] = { 20.0f, 21.0f, 22.0f };
+    float got;
+    CHECK(!mt_mqtt_sequence_next(&t, &got));
+    CHECK(mt_mqtt_sequence_set(&t, v, 3, &err));
+    CHECK_EQ_INT(mt_rules_count(&t), 3);
+    CHECK(mt_mqtt_sequence_next(&t, &got) && got == 20.0f);
+    CHECK(mt_mqtt_sequence_next(&t, &got) && got == 21.0f);
+    CHECK(mt_mqtt_sequence_next(&t, &got) && got == 22.0f);
+    CHECK(mt_mqtt_sequence_next(&t, &got) && got == 20.0f); /* wraps */
+    /* setting it again starts at t1 and does not count twice */
+    CHECK(mt_mqtt_sequence_set(&t, v + 1, 2, &err));
+    CHECK_EQ_INT(mt_rules_count(&t), 3);
+    CHECK(mt_mqtt_sequence_next(&t, &got) && got == 21.0f);
+
+    /* fill the budget with HTTP rules: 3 MQTT + 13 HTTP = 16 */
+    char line[64];
+    for (int i = 0; i < 13; i++) {
+        snprintf(line, sizeof(line), "GET /r%d -> 200", i);
+        mt_rule_t r = rule(line);
+        CHECK(mt_rules_add(&t, &r, &err));
+    }
+    CHECK_EQ_INT(mt_rules_count(&t), MT_RULES_MAX);
+    mt_rule_t r = rule("GET /one-too-many -> 200");
+    err = NULL;
+    CHECK(!mt_rules_add(&t, &r, &err));
+    CHECK_EQ_STR(err, "too many rules (max 16)");
+    err = NULL;
+    CHECK(!mt_mqtt_payload_set(&t, "mt/device/00:11:22:33:44:55", "{}", &err));
+    CHECK_EQ_STR(err, "too many rules (max 16)");
+    /* replacing still works when full */
+    CHECK(mt_mqtt_payload_set(&t, "mt/system/info", "x", &err));
+    CHECK(mt_mqtt_sequence_set(&t, v, 1, &err));
+
+    /* removing frees budget */
+    CHECK(mt_mqtt_sequence_clear(&t));
+    CHECK(!mt_mqtt_sequence_clear(&t));
+    CHECK_EQ_INT(mt_rules_count(&t), 15);
+    CHECK(mt_mqtt_payload_set(&t, "mt/device/00:11:22:33:44:55", "{}", &err));
+    err = NULL;
+    CHECK(!mt_mqtt_sequence_set(&t, v, 1, &err));
+    CHECK_EQ_STR(err, "too many rules (max 16)");
+    CHECK(mt_mqtt_payload_remove(&t, "mt/system/time"));
+    CHECK(!mt_mqtt_payload_remove(&t, "mt/system/time"));
+    CHECK(mt_mqtt_payload_find(&t, "mt/system/info") != NULL);
+    CHECK(mt_mqtt_payload_find(&t, "mt/device/00:11:22:33:44:55") != NULL);
+    CHECK_EQ_INT(mt_rules_count(&t), 15);
+
+    mt_rules_clear(&t);
+    CHECK_EQ_INT(mt_rules_count(&t), 0);
+    CHECK(mt_mqtt_payload_find(&t, "mt/system/info") == NULL);
+    CHECK(!mt_mqtt_sequence_next(&t, &got));
+}
+
 int main(void)
 {
     test_server();
@@ -415,6 +592,8 @@ int main(void)
     test_content_type_status();
     test_normal_removes();
     test_sequence();
+    test_mqtt_parse();
+    test_mqtt_table();
 
     printf("%s: %d checks, %d failures\n",
            s_failures ? "FAILED" : "OK", s_checks, s_failures);

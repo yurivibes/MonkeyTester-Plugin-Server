@@ -392,12 +392,35 @@ static void test_json(void)
                           SERVER_JSON_DEVICE_MAX) > 0);
 
     server_info_t info = { "tsserver-1a2b3c", "aa:bb:cc:1a:2b:3c", "0.1.0",
-                        "192.168.125.20", true, 2 };
+                        "192.168.125.20", true, 2, 1883 };
     server_json_info(&info, s_buf, SERVER_JSON_INFO_MAX);
     CHECK_EQ_STR(s_buf,
         "{\"proto\":1,\"role\":\"server\",\"device\":\"tsserver-1a2b3c\","
         "\"mac\":\"aa:bb:cc:1a:2b:3c\",\"fw\":\"0.1.0\",\"ip\":\"192.168.125.20\","
-        "\"time_synced\":true,\"sensors\":2}");
+        "\"time_synced\":true,\"sensors\":2,\"mqtt\":1883}");
+    info.mqtt_port = 0; /* broker not running */
+    server_json_info(&info, s_buf, SERVER_JSON_INFO_MAX);
+    CHECK(strstr(s_buf, ",\"mqtt\":0}") != NULL);
+    info.mqtt_port = -1; /* release build: no broker, no field */
+    server_json_info(&info, s_buf, SERVER_JSON_INFO_MAX);
+    CHECK(strstr(s_buf, "mqtt") == NULL);
+    CHECK(strstr(s_buf, ",\"sensors\":2}") != NULL);
+
+    /* mt/system/time (server-protocol.md 4a): 12 h, no leading zero, no space */
+    char clk[16];
+    server_format_clock12(9, 7, clk, sizeof(clk));
+    CHECK_EQ_STR(clk, "9:07AM");
+    server_format_clock12(22, 22, clk, sizeof(clk));
+    CHECK_EQ_STR(clk, "10:22PM");
+    server_format_clock12(0, 5, clk, sizeof(clk));
+    CHECK_EQ_STR(clk, "12:05AM");
+    server_format_clock12(12, 0, clk, sizeof(clk));
+    CHECK_EQ_STR(clk, "12:00PM");
+    server_format_clock12(23, 59, clk, sizeof(clk));
+    CHECK_EQ_STR(clk, "11:59PM");
+    CHECK_EQ_INT(server_format_clock12(10, 22, clk, 7), 0); /* too small */
+    server_json_time(22, 22, s_buf, SERVER_JSON_TIME_MAX);
+    CHECK_EQ_STR(s_buf, "{\"time\":\"10:22PM\"}");
     server_json_error("unknown device", s_buf, 64);
     CHECK_EQ_STR(s_buf, "{\"error\":\"unknown device\"}");
 

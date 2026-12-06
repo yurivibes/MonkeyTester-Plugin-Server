@@ -79,10 +79,42 @@ menu "Test control"
             Accept "@mt <id> <command> [args]" lines on the console UART so
             a test harness (the MonkeyTester-Esp32 plugin) can load HTTP
             response rules for the server's API (status/body, delay, hang,
-            sequence), turn the station off, forget sensors,
-            factory-reset the registry and read the network settings
-            (`config get`). Rules are RAM only. On in every
+            sequence), steer the MQTT live feed (mqtt off/on, publish
+            off/on, payload overrides, sequence), turn the station off,
+            forget sensors, factory-reset the registry and read the
+            network settings (`config get`). Rules are RAM only. On in every
             "-test" flake package; never in production firmware.
-            Protocol: docs/mt-control.md.
+            Protocol: docs/mt-control.md. Also brings the embedded MQTT
+            broker and live feed (the options below).
+
+    config SERVER_TZ
+        string "Time zone (POSIX TZ string)"
+        depends on MT_CONTROL
+        default "UTC0"
+        help
+            Time zone of the mt/system/time display string ("10:22PM"),
+            e.g. "EST5EDT,M3.2.0,M11.1.0" or "CET-1CEST,M3.5.0,M10.5.0/3".
+            docs/server-protocol.md section 4a. Test builds only.
+
+    config SERVER_MQTT_PORT
+        int "MQTT broker port"
+        depends on MT_CONTROL
+        default 1883
+        range 1 65535
+        help
+            TCP port of the embedded MQTT 3.1.1 broker (the live feed,
+            docs/server-protocol.md section 4a), advertised as the mDNS
+            TXT record mqtt= and in /info.json. Test builds only
+            (MT_CONTROL): the release firmware has no broker.
+
+    config SERVER_MQTT_MAX_CLIENTS
+        int "MQTT broker: maximum clients"
+        depends on MT_CONTROL
+        default 4
+        range 1 8
+        help
+            Clients connected at once; CONNECT beyond this is refused
+            (CONNACK 3). Each client costs about 10 KB of heap while
+            connected (4 KB receive + 6 KB send buffer).
 
 endmenu

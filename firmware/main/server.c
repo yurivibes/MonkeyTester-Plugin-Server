@@ -6,6 +6,11 @@
  * NVS: written immediately when a sensor registers and at most once per
  * minute per sensor afterwards (server_core decides); erased on forget,
  * eviction and factory reset. History is RAM only.
+ *
+ * Every registry change is passed on to the MQTT live feed
+ * (mqtt_feed_device_changed) after the registry lock is released. The feed
+ * exists in test builds only (CONFIG_MT_CONTROL); release builds compile
+ * those calls to no-ops.
  */
 
 #include "server.h"
@@ -14,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/time.h>
+#include <time.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -24,6 +30,8 @@
 #include "esp_timer.h"
 #include "nvs.h"
 
+#include "mqtt_broker.h"
+#include "mqtt_feed.h"
 #include "wifi.h"
 
 static const char *TAG = "server";
@@ -68,6 +76,12 @@ static void on_time_sync(struct timeval *tv)
 
 void server_time_start(void)
 {
+#if CONFIG_MT_CONTROL
+    /* local time for mt/system/time (POSIX TZ string; test builds only,
+     * like the MQTT live feed) */
+    setenv("TZ", CONFIG_SERVER_TZ, 1);
+    tzset();
+#endif
     esp_sntp_config_t cfg = ESP_NETIF_SNTP_DEFAULT_CONFIG(CONFIG_SERVER_SNTP_SERVER);
     cfg.sync_cb = on_time_sync;
     esp_err_t err = esp_netif_sntp_init(&cfg);
@@ -181,6 +195,34 @@ int server_sensor_count(void)
     return n;
 }
 
+bool server_sensor_known(const char *mac)
+{
+    lock();
+    bool known = server_registry_find(&s_reg, mac) >= 0;
+    unlock();
+    return known;
+}
+
+int server_sensor_list(char (*macs)[SERVER_MAC_STR_LEN + 1], bool *online, int max)
+{
+    server_now_t now = server_now();
+    int n = 0;
+    lock();
+    for (int i = 0; i < SERVER_MAX_SENSORS && n < max; i++) {
+        const server_sensor_t *s = &s_reg.s[i];
+        if (!s->used) {
+            continue;
+        }
+        strcpy(macs[n], s->mac);
+        if (online != NULL) {
+            online[n] = server_sensor_online(s, now);
+        }
+        n++;
+    }
+    unlock();
+    return n;
+}
+
 int server_post_report(const char *body, const float *temp_override,
                     char *resp, size_t cap)
 {
@@ -221,7 +263,9 @@ int server_post_report(const char *body, const float *temp_override,
     if (out.evicted) {
         ESP_LOGI(TAG, "evicted %s (offline longest) for %s",
                  out.evicted_mac, rep.mac);
+        mqtt_feed_device_changed(out.evicted_mac); /* clears its topic */
     }
+    mqtt_feed_device_changed(rep.mac);
     if (out.registered) {
         ESP_LOGI(TAG, "registered %s (%s, %s)", rep.mac, rep.device, rep.ip);
     }
@@ -289,6 +333,11 @@ size_t server_info_json(char *buf, size_t cap)
         .ip          = ip,
         .time_synced = s_time_synced,
         .sensors     = server_sensor_count(),
+#if CONFIG_MT_CONTROL
+        .mqtt_port   = mqtt_broker_port(),
+#else
+        .mqtt_port   = -1, /* no broker in release builds: no "mqtt" field */
+#endif
     };
     return server_json_info(&info, buf, cap);
 }
@@ -303,12 +352,17 @@ bool server_forget(const char *mac)
     unlock();
     if (ok) {
         ESP_LOGI(TAG, "forgot %s", mac);
+        mqtt_feed_device_changed(mac); /* clears its topic */
     }
     return ok;
 }
 
 esp_err_t server_factory_reset(void)
 {
+#if CONFIG_MT_CONTROL
+    char macs[SERVER_MAX_SENSORS][SERVER_MAC_STR_LEN + 1];
+    int n = server_sensor_list(macs, NULL, SERVER_MAX_SENSORS);
+#endif
     lock();
     server_registry_clear(&s_reg);
     nvs_handle_t h;
@@ -322,5 +376,10 @@ esp_err_t server_factory_reset(void)
     }
     unlock();
     ESP_LOGW(TAG, "factory reset: registry erased (%s)", esp_err_to_name(err));
+#if CONFIG_MT_CONTROL
+    for (int i = 0; i < n; i++) {
+        mqtt_feed_device_changed(macs[i]); /* clears the retained topics */
+    }
+#endif
     return err;
 }

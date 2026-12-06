@@ -3,7 +3,8 @@
 Test builds of the server (`CONFIG_MT_CONTROL=y`, on in every `…-test` flake
 package) let a test harness — the
 [MonkeyTester-Esp32](http://192.168.125.70:3000/blackjackfruit/MonkeyTester-Esp32)
-plugin — tell the server **how to answer the app** (and the sensors). Before an
+plugin — tell the server **how to answer the app** (and the sensors) — over HTTP and
+over its MQTT broker. Before an
 app test checks a screen, it loads a few response rules ("answer
 `GET /devices` with 500"), and the server's HTTP server answers by those rules
 until they are cleared. Release firmware built without `MT_CONTROL` has none
@@ -31,7 +32,8 @@ the values the firmware was built with.
 - Unsolicited: `@mt - ready <status-json>` once at boot, after the HTTP
   server and Wi-Fi have been started. Its `"role":"server"` is how the plugin
   tells the server from a sensor (`device=server`).
-- Request lines are at most 256 bytes; longer ones get `err`.
+- Request lines are at most 320 bytes; longer ones get `err` (room for a
+  `rule mqtt payload` with a 63-byte topic and a 200-byte body).
 
 ## Commands
 
@@ -40,7 +42,7 @@ the values the firmware was built with.
 | `ping` | — | `{"proto":4}` |
 | `status` | — | status object |
 | `rule <rule-line>` | Apply one change (grammar below). Changes accumulate: a rule for the same method and path replaces the earlier one, `-> normal` removes it, everything else stays as it was | `{"rules":<count>}` |
-| `clear` | Drop every rule and directive: the server behaves normally again | `{"rules":0}` |
+| `clear` | Drop every rule and directive (HTTP and MQTT): the server behaves normally again, and every MQTT topic an override touched is republished with its real payload | `{"rules":0}` |
 | `reboot` | Reply, then reboot (rules are lost; the registry survives, history does not) | `{"rebooting":true}` |
 | `factory-reset` | Erase the sensor registry (NVS) and all history, reply, then reboot | `{"rebooting":true}` |
 | `config get` | Read the network settings (below) | `{"config":{…},"password_set":true}` |
@@ -55,7 +57,8 @@ message saying what is wrong.
 ```json
 {"proto":4,"role":"server","device":"tsserver-1a2b3c","mac":"aa:bb:cc:1a:2b:3c",
  "ip":"192.168.125.20","ssid":"MyNet","rules":0,"sensors":2,
- "time_synced":true,"wifi":"on","ip_mode":"static"}
+ "time_synced":true,"wifi":"on","ip_mode":"static","mqtt":"on","mqtt_publish":"on",
+ "mqtt_port":1883,"mqtt_clients":1,"mqtt_state":"listening"}
 ```
 
 One line. `ip` is `""` without a lease. `ssid` is the network the station
@@ -63,6 +66,12 @@ uses. `sensors` is the number of sensors in the registry, `time_synced`
 whether SNTP has set the clock, `wifi` the `wifi on|off` directive, `ip_mode`
 how the station got its address (`static`, or `dhcp`: `ip` is `dhcp`, or the
 static settings did not parse). Proto 3's `pending_reboot` is gone.
+`mqtt` / `mqtt_publish` are the MQTT directives below, `mqtt_port` the
+broker's port (0 if it could not listen), `mqtt_clients` the number of
+clients connected to the broker now (lets a test wait until the app has
+subscribed), `mqtt_state` `listening` (or `error: broker not running` if
+the broker could not listen; like the fake server's). `rules` counts HTTP
+rules and MQTT `payload` / `sequence` overrides together.
 
 ## Network settings
 
@@ -173,10 +182,74 @@ wifi off      # leave the network and stop re-associating
 wifi on
 ```
 
-The server has no MQTT client, so `mqtt on|off` is rejected, as are the
-sensor's `report` and `temp` directives.
+The sensor's `report` and `temp` directives are rejected.
+
+### MQTT (the live feed: time + temperatures, server-protocol.md 4a)
+
+The embedded MQTT broker (TCP port `CONFIG_SERVER_MQTT_PORT`, default 1883,
+TXT `mqtt=`) is part of the test builds only, like the rest of MT control;
+release firmware has no broker. Grammar, topic checks, error messages and
+semantics are the fake server's (`fake_hub.py`, `_mqtt_directive` /
+`_republish`), so the same test lines work on both.
+
+```
+mqtt off                          # broker drops every client and refuses new ones
+mqtt on                           # broker accepts clients again (they get the retained state)
+mqtt publish off                  # broker stays up, the server stops publishing:
+                                  #   the app stays connected but sees no changes
+mqtt publish on                   # publish again, and republish every topic now
+mqtt payload <topic> <body>       # <topic>'s retained payload is <body> instead
+mqtt payload <topic> empty        # <topic>'s retained payload is zero bytes
+mqtt payload <topic> normal       # remove the override, republish the real one
+mqtt sequence <t1> [<t2> …]       # readings published in turn: see below
+mqtt sequence normal
+```
+
+- `<topic>` is the **whole topic**, as a client sees it:
+  `mt/system/time`, `mt/system/info` or `mt/device/<mac>`
+  (`<mac>` lower case with colons), e.g. `mqtt payload mt/system/time …`.
+  The same line works on a board and on the fake. A topic without the `mt/`
+  root or any other topic gets `err`.
+- A `time` override is published every second in place of the real time,
+  so `mqtt payload mt/system/time {"time":"10:22PM"}` makes the client show
+  `10:22PM`, and `mqtt payload mt/system/time empty` clears it (the client
+  shows `--:--`). The override goes out whether or not SNTP has synced the
+  board's clock (`time_synced` false): without an override nothing is
+  published on `mt/system/time` until the clock is synced.
+- `payload` publishes the override at once (retained, QoS 0; after
+  `mqtt publish on` if publishing is off) and keeps it: every
+  time the server would publish that topic it publishes the override instead,
+  until `normal` or `clear`. `<body>` is the rest of the line, sent as-is,
+  with the same `{device}`, `{mac}`, `{ip}`, `{ts_ms}` placeholders and the
+  same 200-byte limit as an HTTP rule body. It need not be JSON (a malformed
+  payload is a valid test). The override works for a `<mac>` the server has
+  never seen: the app sees a sensor that only exists on MQTT.
+  `empty` simulates a forgotten sensor without touching the registry.
+- `sequence` replaces `temperature_c` in every `devices/<mac>` message the
+  server publishes with the next value (`ok` true, `err` 0), in turn, wrapping
+  like the HTTP `sequence`; the registry and history keep the real readings.
+  Every publish moves it on once, so with two sensors reporting they take
+  alternate values. Setting it again starts at `<t1>`. Same value rules as
+  HTTP (1–8 values, -55..125). A `payload` override for a topic wins over
+  `sequence`.
+- `mqtt publish off` stops the `time` ticks too (a client's clock stops).
+- `mqtt off` closes every client connection without a DISCONNECT (the app
+  sees the server vanish while HTTP keeps working); `mqtt on` lets clients
+  reconnect, and they get the retained state as normal.
+- `wifi off` takes MQTT down with the network; the directives keep their
+  state.
+- Errors (`err {"error":"…"}`), as the fake server's:
+  `expected mqtt on|off, publish, payload or sequence` (`mqtt` alone),
+  `unknown mqtt directive '<word>' (on, off, publish, payload or sequence)`
+  (also `mqtt on <more>`), `expected mqtt publish on|off`,
+  `expected mqtt payload <topic> <body>|empty|normal`,
+  `topic too long (max 63)`, `bad topic '<topic>': write the whole topic,
+  mt/system/time, mt/system/info or mt/device/<mac> (mac lower case with
+  colons)`, `payload too long (max 200 bytes)`, `too many rules (max 16)`,
+  and the HTTP `sequence` value errors.
 
 ### Limits
 
-Up to 16 response rules; a body is at most 200 bytes; a path at most 63; a
-`sequence` has at most 8 values. Going over gets `err`.
+Up to 16 rules (HTTP rules plus MQTT `payload` overrides plus an MQTT
+`sequence`); a body or MQTT payload is at most 200 bytes; a path or MQTT topic
+at most 63; a `sequence` has at most 8 values. Going over gets `err`.

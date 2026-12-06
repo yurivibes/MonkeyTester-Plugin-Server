@@ -962,8 +962,42 @@ size_t server_json_info(const server_info_t *info, char *buf, size_t cap)
     jw_raw(&w, info->time_synced ? ",\"time_synced\":true,\"sensors\":"
                                  : ",\"time_synced\":false,\"sensors\":");
     jw_fmt_ll(&w, info->sensors);
+    if (info->mqtt_port >= 0) {  /* -1: release build, no broker, no field */
+        jw_raw(&w, ",\"mqtt\":");
+        jw_fmt_ll(&w, info->mqtt_port);
+    }
     jw_raw(&w, "}");
     return jw_done(&w);
+}
+
+size_t server_format_clock12(int hour, int minute, char *buf, size_t cap)
+{
+    if (hour < 0 || hour > 23 || minute < 0 || minute > 59) {
+        hour = 0, minute = 0;
+    }
+    int h12 = hour % 12 == 0 ? 12 : hour % 12;
+    int n = snprintf(buf, cap, "%d:%02d%s", h12, minute, hour < 12 ? "AM" : "PM");
+    if (n < 0 || (size_t)n >= cap) {
+        if (cap) {
+            buf[0] = '\0';
+        }
+        return 0;
+    }
+    return (size_t)n;
+}
+
+size_t server_json_time(int hour, int minute, char *buf, size_t cap)
+{
+    char t[12];
+    server_format_clock12(hour, minute, t, sizeof(t));
+    int n = snprintf(buf, cap, "{\"time\":\"%s\"}", t);
+    if (n < 0 || (size_t)n >= cap) {
+        if (cap) {
+            buf[0] = '\0';
+        }
+        return 0;
+    }
+    return (size_t)n;
 }
 
 size_t server_json_error(const char *msg, char *buf, size_t cap)
