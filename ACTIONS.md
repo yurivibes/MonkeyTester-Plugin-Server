@@ -7,8 +7,10 @@ parameter schemas.
 ## Devices and roles
 
 This plugin owns the **`role: hub`** boards — the project calls them "server"
-boards (`docs/server-protocol.md` in the server firmware; the firmware's status field
-says `hub`, which stays the wire value and `server` is only a `device=` alias).
+boards ([firmware/docs/server-protocol.md](firmware/docs/server-protocol.md)). The
+bundled firmware's `status` says `"role":"server"`; older firmware says `hub`.
+The plugin accepts both and reports `hub` (`details.role`), and `device=hub`
+and `device=server` are the same alias.
 Sensor boards belong to the ESP32-SENSOR plugin: a node that answers `status`
 with `role: sensor` (or one that never answers MT control at all, which counts
 as a sensor) is probed, dropped and its console lock released so ESP32-SENSOR
@@ -50,9 +52,11 @@ nothing there.
 ## The fake server
 
 When no hub board is attached, the plugin runs the server in software so app
-tests don't need a board. It implements the server firmware's `docs/server-protocol.md`
+tests don't need a board. It implements
+[firmware/docs/server-protocol.md](firmware/docs/server-protocol.md)
 sections 1-4 and 4a (MQTT) and the server rule language from
-`docs/mt-control.md` (including its `mqtt` directives), on the plugin's host:
+[firmware/docs/mt-control.md](firmware/docs/mt-control.md) (including its `mqtt`
+directives), on the plugin's host:
 
 - **HTTP** on `0.0.0.0:8092` (`ESP32_FAKE_HUB_PORT`, `ESP32_FAKE_HUB_BIND`; LAN on purpose, the sensor board connects over Wi-Fi; bodies over 4 KiB are a 413, see SECURITY.md):
   `POST /report`, `GET /info.json`, `GET /devices`, `GET /devices/<mac>`,
@@ -78,9 +82,10 @@ sections 1-4 and 4a (MQTT) and the server rule language from
   `/devices` says why and TXT has no `mqtt=`. `details.mqtt_clients` shows how
   many clients (the app) are connected.
 - **mDNS:** `_tsserver._tcp`, instance and hostname `tshub-fake`, TXT `proto=1`,
-  `mac=02:00:00:fa:4e:01`, `fw=<plugin version>`, `mqtt=<broker port>`, on one IPv4 address: the
-  hard-coded `192.168.125.20` (`FAKE_HUB_DEFAULT_ADDR` in `fake_hub.py`, update it
-  for your network), or `ESP32_FAKE_HUB_ADDR`. Needs python `zeroconf`
+  `mac=02:00:00:fa:4e:01`, `fw=<plugin version>`, `mqtt=<broker port>`, on one IPv4 address:
+  `ESP32_FAKE_HUB_ADDR` (set it to your host's IP), else the hard-coded
+  `FAKE_HUB_DEFAULT_ADDR` in `fake_hub.py`, which is set for the maintainer's
+  network. Needs python `zeroconf`
   (in the flake; `pip install zeroconf` otherwise). If advertising fails, HTTP
   keeps working and `details.mdns` in `/devices` says why.
 - **Mock clock — the fake never serves the host's real time.** Every wall-clock
@@ -157,8 +162,9 @@ bad one fails the job at once with `bad_request` and `<key>: <why>`.
    `GET /config` comes from here (or the ROM boot banner).
 2. Settings: the step's keys, else the plugin's **stored values** (the six
    values of the last bundled-firmware `flash` that passed), else the
-   firmware's Kconfig defaults (no Wi-Fi, `192.168.125.20`, `255.255.255.0`,
-   gateway `.1`, DNS `.9`). A `wifi_password` left out (or `null`) keeps the
+   firmware's Kconfig defaults (`firmware/main/Kconfig.projbuild`: no Wi-Fi, a
+   fixed static address with netmask `255.255.255.0`, gateway and DNS set for
+   the maintainer's network). A `wifi_password` left out (or `null`) keeps the
    stored password; `wifi_password=""` builds for an open network. An empty
    `dns` is passed to the build as the gateway's address (the flake reads an
    empty variable as "keep the default"); the board treats both the same.
@@ -181,9 +187,11 @@ bad one fails the job at once with `bad_request` and `<key>: <why>`.
 unless `wait_ready=true`.
 
 ```
-ESP32-SERVER: flash ip=192.168.125.30
+ESP32-SERVER: flash ip=192.168.1.30 gateway=192.168.1.1 dns=192.168.1.1
 ESP32-SERVER: flash ip=dhcp wifi_ssid=MyNet wifi_password=secret123
 ```
+
+(`192.168.1.x` are example addresses; use your own network's.)
 
 `wifi_password` never comes back: job `params` show it as `***`.
 
@@ -213,9 +221,10 @@ The test's inline block states **only what changes** in how the device answers
 the app. Everything not mentioned stays as it was. On a hub board the plugin
 doesn't interpret the rules: blank and `#` lines are dropped and each line goes
 out as `rule <line>` over the MT control protocol; the rule language belongs to
-the firmware (its `docs/server-protocol.md`, `docs/mt-control.md`: HTTP
+the firmware ([firmware/docs/mt-control.md](firmware/docs/mt-control.md): HTTP
 responses with a status and body, `hang`, `delay`, `sequence`, `normal` to undo
-one rule). On the fake server the plugin applies the same rule language itself
+one rule; methods `GET`, `POST`, `DELETE`, `ANY`). On the fake server the plugin
+applies the same rule language itself, with methods `GET`, `POST` and `ANY`
 (`<METHOD> <path> -> <status> [<body>]`, `hang`, `delay <ms> <status> [<body>]`,
 `sequence <t1> …`, `normal`; `{device}` `{mac}` `{ip}` `{ts_ms}` substituted;
 `sequence` replaces every `temperature_c` with the next value; `hang` holds the
@@ -223,8 +232,8 @@ request up to 120 s; a rule for `POST /report` replaces the real handler).
 
 ### MQTT directives (the app's live feed)
 
-Same lines on a hub board and on the fake server (firmware `docs/mt-control.md`,
-"MQTT"). `<topic>` is the **whole topic**: `mt/system/time`, `mt/system/info`
+Same lines on a hub board and on the fake server
+([firmware/docs/mt-control.md](firmware/docs/mt-control.md), "MQTT"). `<topic>` is the **whole topic**: `mt/system/time`, `mt/system/info`
 or `mt/device/<mac>` — the same on the fake and on a board. On a board the
 broker (TCP 1883, TXT `mqtt=`) is part of the `-test` firmware
 (`nix build ./firmware#firmware-c3-release-test`, the one MT control needs
@@ -310,8 +319,10 @@ step that must not fail for an unrelated reason). `reset`, `factory-reset` and
 seconds to get its DHCP lease, and the check doesn't wait. The fake server is
 software on the plugin host and always reachable.
 
-Sensor directives (`report on|off`, `temp …`, `wifi`/`mqtt`) belong to sensor
-boards at the ESP32-SENSOR plugin; a hub board rejects them.
+Sensor directives (`report on|off`, `temp …`) belong to sensor boards at the
+ESP32-SENSOR plugin; a hub board and the fake server reject them. A hub board
+also takes `wifi off` / `wifi on` (leave the network and stop re-associating /
+rejoin); the fake server has no radio and rejects `wifi`.
 
 Rules stay on the board until `clear`, a `reset`, or a reflash. If the device
 rejects a line, the job fails with `rule_rejected`; `result.line` says which
@@ -327,7 +338,10 @@ aren't sent.
 | `rule_rejected` | failed | The firmware rejected a rule line (`result.line`, `result.error`) |
 | `not_on_network` | failed | `expect` on a hub board whose fresh `status` has no `ip`: the app can't reach it; no rule was sent (`result.ssid`, `result.status`) |
 | `no_reply` | failed | No MT reply in time: hung firmware or a build without MT control |
+| `not_ready` | failed | After `flash`/`reset`/`factory-reset` the board didn't print `@mt - ready` (or answer `status`) in time (`ESP32_READY_TIMEOUT_S`): crashed, or a build without MT control |
+| `unexpected_response` | failed | `factory-reset` got an odd reply, or the board still had rules after the reboot |
 | `device_error` | failed | The firmware answered `err` to `clear`/`forget`, or the fake server doesn't know the MAC given to `forget` |
+| `device_busy` | (HTTP 409 on `POST /jobs`) | Another job is already running on that device |
 | `unknown_device` | (HTTP 404 on `POST /jobs`) | `device=` matched nothing: no hub board and `ESP32_FAKE_HUB=off`, or an unknown MAC/port |
 | `unknown_action` | (HTTP 404 on `POST /jobs`) | Sensor-side actions (`ble-advertise`, `broadcast-ssid`) live in the ESP32-SENSOR plugin |
 | `wrong_plugin` | (HTTP 404 on `POST /jobs`) | `device=sensor`: belongs to the ESP32-SENSOR plugin |
@@ -336,6 +350,8 @@ aren't sent.
 | `build_failed` | error | `nix build` of the bundled firmware failed (last 40 lines in the message) |
 | `chip_unknown`, `unsupported_chip` | error | `esptool chip-id` failed / named a chip the bundled firmware has no build for |
 | `unsupported` | error | `flash` or `reset` on the fake server |
+| `wrong_role` | error | `forget` on a board that isn't a hub |
+| `no_reset_pin` | error | `reset` of a native USB-Serial-JTAG board with no esptool to reset it |
 | `bad_firmware` | error | `firmware_dir` has no usable `flasher_args.json` or images |
 | `flash_failed`, `reset_failed`, `tool_missing` | error | esptool failed or isn't installed |
 | `port_closed`, `port_error` | error | The serial port went away |

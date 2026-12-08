@@ -22,11 +22,14 @@ Sensors report over HTTP. The server serves two kinds of client:
   sensors' **temperatures** (`mt/device/<mac>`). First client:
   TimeAppDemo, which finds the server over mDNS.
 
-Repos: server firmware = `Esp32-Server`; sensor firmware =
-`Esp32-Sensor` (BLE provisioning, `POST /report` client); apps =
-`TemperatureSensor-App` (HTTP) and `TimeAppDemo` (MQTT); test plugin =
-`MonkeyTester-Plugin-Server` (drives the server board, and a fake server when
-no server board is attached).
+Repos: server firmware = `firmware/` in MonkeyTester-Plugin-Server; sensor
+firmware = `Esp32-Sensor` (BLE provisioning, `POST /report` client); apps =
+`TemperatureSensor-App` (HTTP) and `TimeAppDemo` (MQTT); test plugins =
+`MonkeyTester-Plugin-Server` (`ESP32-SERVER`: builds, flashes and drives the
+server board, and runs a fake server when no server board is attached) and
+`MonkeyTester-Plugin-Esp32` (`ESP32-SENSOR`: the sensor boards).
+
+Addresses in this document (`192.168.1.x`) are examples only.
 
 ## 1. Discovery (mDNS / DNS-SD)
 
@@ -42,15 +45,16 @@ no server board is attached).
   answer. They re-browse after 3 consecutive failed reports and every 5 min
   while no server is known. A build-time override (`SERVER_HOST`, empty = use mDNS)
   skips discovery.
-- **The server has a fixed address** by default: `192.168.125.20`
-  (`WIFI_STATIC_IP`, DHCP when built with that option empty).
+- **The server has a fixed address** by default (`WIFI_STATIC_IP` in
+  `main/Kconfig.projbuild`, set at build time with `SERVER_STATIC_IP`; DHCP
+  when built with `SERVER_STATIC_IP=dhcp`).
 - **MQTT clients (TimeAppDemo) browse `_tsserver._tcp`** (Android
   `NsdManager`, iOS `NWBrowser`; iOS needs `NSLocalNetworkUsageDescription` and
   `NSBonjourServices = ["_tsserver._tcp"]` in Info.plist — no restricted
   entitlement). From the answer they take the host address and the MQTT port
   (TXT `mqtt`).
 - **TemperatureSensor-App does not browse** (unchanged): it uses a fixed default
-  server address (it should be the server's `192.168.125.20`), and Settings has
+  server address (it should be the server's static address), and Settings has
   a manual "Server address" (host or IP, optional `:port`) that wins when set.
   iOS still needs `NSLocalNetworkUsageDescription` to reach the server; the app
   raises the Local Network prompt on the setup intro sheet.
@@ -67,7 +71,7 @@ the reading in one message.
 POST /report HTTP/1.1
 Content-Type: application/json
 
-{"proto":1,"mac":"7c:df:a1:a4:8f:44","device":"ts-a1a48f44","ip":"192.168.125.6",
+{"proto":1,"mac":"7c:df:a1:a4:8f:44","device":"ts-a1a48f44","ip":"192.168.1.6",
  "fw":"0.2.0","interval_s":3,"temperature_c":21.5,"ok":true,"err":0}
 ```
 
@@ -114,7 +118,7 @@ All responses are `application/json`. CORS is not needed (native app).
 
 ```json
 {"proto":1,"role":"server","device":"tsserver-1a2b3c","mac":"aa:bb:cc:1a:2b:3c",
- "fw":"0.1.0","ip":"192.168.125.20","time_synced":true,"sensors":2,"mqtt":1883}
+ "fw":"0.1.0","ip":"192.168.1.20","time_synced":true,"sensors":2,"mqtt":1883}
 ```
 
 The app uses it to check a configured server address ("is this a server?").
@@ -127,7 +131,7 @@ leaves the field out.
 Every known sensor, sorted by `mac`:
 
 ```json
-[{"mac":"7c:df:a1:a4:8f:44","device":"ts-a1a48f44","ip":"192.168.125.6",
+[{"mac":"7c:df:a1:a4:8f:44","device":"ts-a1a48f44","ip":"192.168.1.6",
   "fw":"0.2.0","online":true,"age_s":2,"last_seen_ms":1793920000000,
   "temperature_c":21.5,"ok":true,"err":0}]
 ```
@@ -195,7 +199,7 @@ clients and subscribe; they never publish.
   {"time":"10:22PM"}
 
   mt/device/7c:df:a1:a4:8f:44
-  {"mac":"7c:df:a1:a4:8f:44","device":"ts-a1a48f44","ip":"192.168.125.6",
+  {"mac":"7c:df:a1:a4:8f:44","device":"ts-a1a48f44","ip":"192.168.1.6",
    "fw":"0.2.0","online":true,"age_s":0,"last_seen_ms":1793920000000,
    "temperature_c":21.5,"ok":true,"err":0}
   ```
@@ -281,7 +285,9 @@ published readings.
   - `forget <mac>`: like `DELETE /devices/<mac>`; `ok {"ok":true,"sensors":<n>}`,
     `err {"error":"unknown device"}`.
 - Status object: `{"proto":4,"role":"server","device":"tsserver-…","mac":"…","ip":"…",
-  "ssid":"…","rules":0,"sensors":2,"time_synced":true,"wifi":"on","ip_mode":"static"}`.
+  "ssid":"…","rules":0,"sensors":2,"time_synced":true,"wifi":"on","ip_mode":"static",
+  "mqtt":"on","mqtt_publish":"on","mqtt_port":1883,"mqtt_clients":0,"mqtt_state":"listening"}`
+  (mt-control.md, "Status object").
 
 ### Sensor (`role: sensor`)
 
@@ -299,16 +305,20 @@ temp normal           # report the probe again
 Status gains `"role":"sensor"`, `"server":"<host:port or empty>"`,
 `"report":"on|off"`, `"last_report":"ok|fail|none"`.
 
-## 7. Test plugin (`esp32`)
+## 7. Test plugins (`ESP32-SERVER`, `ESP32-SENSOR`)
 
-- One plugin drives every board: `device=` takes a MAC, **`sensor`** or
-  **`server`**. Omitted = `sensor` (exactly one sensor must be attached).
-- `device=server` resolves to an attached board whose status says `role: server`.
-  When none is attached, it resolves to the plugin's **fake server** (a software
-  implementation of sections 1–4 and the server's rule language from section 6,
-  run by the plugin on the host it runs on, advertised over mDNS as
-  `tsserver-fake`). `ESP32_FAKE_SERVER=auto` (default) / `on` (always the fake) /
-  `off` (never). The fake server also runs an MQTT broker with the topics of
+- Two plugins split the boards by role: `ESP32-SERVER`
+  (MonkeyTester-Plugin-Server, :8093) owns the server boards, `ESP32-SENSOR`
+  (MonkeyTester-Plugin-Esp32, :8091) the sensor boards. A test step names the
+  plugin: `ESP32-SERVER: <action> [key=value …]`.
+- On `ESP32-SERVER`, `device=` is a MAC or serial port, or `hub`/`server`
+  (the default when omitted): the one attached board whose status says
+  `role: server` (or `hub`). When none is attached, it resolves to the plugin's
+  **fake server** (a software implementation of sections 1–4 and the server's
+  rule language from section 6, run by the plugin on the host it runs on,
+  advertised over mDNS as `tshub-fake`, HTTP on port 8092).
+  `ESP32_FAKE_HUB=auto` (default) / `on` (always the fake) / `off` (never).
+  `device=sensor` is answered with `wrong_plugin`. The fake server also runs an MQTT broker with the topics of
   section 4a (including `time`) and the `mqtt` directives, and advertises its
   own port in TXT `mqtt=` (it may not be 1883 on the plugin host). The fake
   **never serves real time**: all its wall-clock values (`time`,
@@ -322,11 +332,11 @@ Status gains `"role":"sensor"`, `"server":"<host:port or empty>"`,
 - Example (provision the sensor, then mock the server's answer):
 
 ```
-PLUGIN: esp32 factory-reset device=server
-PLUGIN: esp32 factory-reset device=sensor
-PLUGIN: esp32 ble-advertise device=sensor seconds=0
+ESP32-SERVER: factory-reset
+ESP32-SENSOR: factory-reset
+ESP32-SENSOR: ble-advertise seconds=0
 …provision in the app…
-PLUGIN: esp32 expect device=server
+ESP32-SERVER: expect
   GET /devices -> sequence 17 18 19
 END
 ```

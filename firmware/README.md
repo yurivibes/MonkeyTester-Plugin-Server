@@ -4,9 +4,8 @@ ESP32 server: registry and 3-hour history for Esp32-Sensor boards; the app
 reads all sensor data from it.
 
 The server is an ESP32 / ESP32-C3 on the home network that collects every
-[Esp32-Sensor](http://192.168.125.70:3000/blackjackfruit/Esp32-Sensor)
-board's readings. Sensors push a `POST /report` every sampling interval; the
-app ([TemperatureSensor-App](http://192.168.125.70:3000/blackjackfruit/TemperatureSensor-App))
+Esp32-Sensor board's readings (the sensor firmware, a sibling repo). Sensors
+push a `POST /report` every sampling interval; the app (TemperatureSensor-App)
 talks **only to the server** and never to a sensor over Wi-Fi.
 
 ```
@@ -53,15 +52,16 @@ server side:
   <body>|empty|normal`, `mqtt sequence <t…>|normal`). See
   **[docs/mt-control.md](docs/mt-control.md)**.
 
-Quick check against a running server:
+Quick check against a running server (the addresses are examples; use your
+own):
 
 ```sh
 avahi-browse -rt _tsserver._tcp
 curl http://tsserver-1a2b3c.local/info.json
 curl http://tsserver-1a2b3c.local/devices
 curl -X POST http://tsserver-1a2b3c.local/report -d \
-  '{"proto":1,"mac":"7c:df:a1:a4:8f:44","device":"ts-a1a48f44","ip":"192.168.125.6","fw":"0.2.0","interval_s":3,"temperature_c":21.5,"ok":true,"err":0}'
-mosquitto_sub -h 192.168.125.20 -p 1883 -t 'mt/#' -v     # the live feed
+  '{"proto":1,"mac":"7c:df:a1:a4:8f:44","device":"ts-a1a48f44","ip":"192.168.1.6","fw":"0.2.0","interval_s":3,"temperature_c":21.5,"ok":true,"err":0}'
+mosquitto_sub -h tsserver-1a2b3c.local -p 1883 -t 'mt/#' -v     # the live feed
 ```
 
 ## Build
@@ -96,9 +96,11 @@ Without `--impure` (or with the variables unset) `CONFIG_WIFI_SSID` is empty and
 the server stays offline (it logs an error). The password ends up in the Nix
 store, readable by local users.
 
-The server has a **fixed address**: `192.168.125.20/24`, gateway
-`192.168.125.1`, DNS `192.168.125.9` (VLAN 125). Override any part at build
-time, or build a DHCP server with `SERVER_STATIC_IP=dhcp`:
+The server has a **fixed address** by default: the `WIFI_STATIC_*` Kconfig
+defaults in `main/Kconfig.projbuild` (netmask `255.255.255.0`; address, gateway
+and DNS set for the maintainer's network). Override them for yours at build
+time, or build a DHCP server with `SERVER_STATIC_IP=dhcp` (the addresses below
+are examples):
 
 ```sh
 SERVER_WIFI_SSID='MyNet' SERVER_WIFI_PASSWORD='secret' \
@@ -118,7 +120,8 @@ and topic filters, and the real broker driven over loopback TCP with POSIX
 shims for FreeRTOS/lwIP; no ESP-IDF):
 
 ```sh
-test/host/run.sh          # or: nix build .#host-tests / nix flake check
+test/host/run.sh          # or: nix build .#host-tests
+nix flake check           # host tests + a firmware-c3-release-test build
 ```
 
 Development shell with both toolchains (`MDNS_COMPONENT_DIR` and
@@ -152,10 +155,10 @@ SERVER_FIRMWARE=$PWD/result-server ESP_PORT=/dev/ttyUSB0 nix run .#flash-c3-rele
 | Option | Default | Meaning |
 |---|---|---|
 | `WIFI_SSID` / `WIFI_PASSWORD` | `""` | The network the server joins (flake: `SERVER_WIFI_SSID` / `SERVER_WIFI_PASSWORD`) |
-| `WIFI_STATIC_IP` | `192.168.125.20` | Fixed station address; empty = DHCP (flake: `SERVER_STATIC_IP`, `dhcp` = DHCP) |
+| `WIFI_STATIC_IP` | see `main/Kconfig.projbuild` | Fixed station address; empty = DHCP (flake: `SERVER_STATIC_IP`, `dhcp` = DHCP) |
 | `WIFI_STATIC_NETMASK` | `255.255.255.0` | Netmask with a static address (flake: `SERVER_STATIC_NETMASK`) |
-| `WIFI_STATIC_GATEWAY` | `192.168.125.1` | Gateway with a static address (flake: `SERVER_STATIC_GATEWAY`) |
-| `WIFI_STATIC_DNS` | `192.168.125.9` | DNS server with a static address; empty = the gateway (flake: `SERVER_STATIC_DNS`) |
+| `WIFI_STATIC_GATEWAY` | see `main/Kconfig.projbuild` | Gateway with a static address (flake: `SERVER_STATIC_GATEWAY`) |
+| `WIFI_STATIC_DNS` | see `main/Kconfig.projbuild` | DNS server with a static address; empty = the gateway (flake: `SERVER_STATIC_DNS`) |
 | `HTTP_PORT` | `80` | API port, advertised over mDNS (the protocol fixes 80) |
 | `SERVER_SNTP_SERVER` | `pool.ntp.org` | Time source |
 | `SERVER_TZ` | `UTC0` | POSIX TZ string for the `mt/system/time` display string (test builds) |
@@ -177,11 +180,17 @@ Flash layout: 4 MB, one 1.5 MB factory app partition, NVS at `0x9000`.
 | `main/mqtt_codec.c` | MQTT wire format, packet cap, topic filters (host-tested) |
 | `main/mqtt_feed.c` | What is published when, through the MT `mqtt` directives |
 | `main/wifi.c` | Station + re-association watchdog |
+| `main/netcfg.c` | The build-time network settings (Kconfig) the station uses |
+| `main/mt_config.c` | Network-settings keys, value checks and the `config get` JSON (host-tested) |
 | `main/mt_control.c`, `main/mt_rules.c` | MT control (test builds) and its rule language (host-tested) |
 
 ## Related
 
-- Esp32-Sensor PR #18: the sensor side (`POST /report` client, mDNS
-  browse, MT role `sensor`).
-- MonkeyTester-Esp32 PR #3: the test plugin (`device=server`, fake server).
-- TemperatureSensor-App: discovers and talks to the server.
+- Esp32-Sensor: the sensor side (`POST /report` client, mDNS browse, MT role
+  `sensor`).
+- MonkeyTester-Plugin-Server (this repo's root): the `ESP32-SERVER` test
+  plugin that builds, flashes and drives this firmware and runs the fake
+  server. The sensor boards belong to MonkeyTester-Plugin-Esp32
+  (`ESP32-SENSOR`).
+- TemperatureSensor-App (HTTP) and TimeAppDemo (MQTT): the apps that talk to
+  the server.

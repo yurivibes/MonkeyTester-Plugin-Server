@@ -45,8 +45,8 @@ Environment:
                      sensor board reaches it over Wi-Fi; it is a device-protocol
                      endpoint with no file, flash or subprocess access)
   ESP32_FAKE_HUB_ADDR  IPv4 the fake hub advertises over mDNS and reports as its
-                     `ip` (default 192.168.125.20, FAKE_HUB_DEFAULT_ADDR in
-                     fake_hub.py: update it for your network)
+                     `ip` (default FAKE_HUB_DEFAULT_ADDR in fake_hub.py, set
+                     for the maintainer's network: set this for yours)
   ESP32_FAKE_HUB_MQTT_PORT  the fake hub's MQTT broker port, the app's live feed
                      (default 1883, 0 = any free port, `off` = no broker); it
                      listens on ESP32_FAKE_HUB_BIND and is advertised in mDNS

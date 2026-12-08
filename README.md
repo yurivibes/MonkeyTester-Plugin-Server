@@ -5,8 +5,9 @@ MonkeyTester. It owns
 the **`role: hub`** ESP32 boards plugged into its host — the project's "server"
 boards — drives them over the MT control serial protocol, and runs the **fake
 software server**: a software hub (HTTP API on :8092, the live **MQTT feed** —
-server clock every second + temperatures, for TimeAppDemo — on :1883, registry, history, rule language, mDNS `tshub-fake`) while no
-hub board is attached, so app tests don't need a second board.
+temperatures, plus a mock server clock every second once a test sets it, for
+TimeAppDemo — on :1883, registry, history, rule language, mDNS `tshub-fake`)
+while no hub board is attached, so app tests don't need a second board.
 
 The **server firmware** lives in this repo, in [`firmware/`](firmware/README.md)
 (an ESP-IDF project with its own Nix flake: `nix build ./firmware#firmware-c3-release-test`);
@@ -25,9 +26,10 @@ the same serial console.
 
 MonkeyTester reaches it only through the shared **Device Plugin API**
 (`PLUGIN_API.md` in the MonkeyTester repo). Boards are driven over their serial
-console with the **MT control protocol** (`docs/mt-control.md`), which the
+console with the **MT control protocol**
+([firmware/docs/mt-control.md](firmware/docs/mt-control.md)), which the
 firmware's `…-test` builds include; the server protocol is
-`docs/server-protocol.md` in the server firmware.
+[firmware/docs/server-protocol.md](firmware/docs/server-protocol.md).
 
 ```
 MonkeyTester ──HTTP (plugin API)──► esp32_plugin.py :8093 (Linux or macOS)
@@ -141,7 +143,7 @@ settings:
 | `ESP32_FAKE_HUB` | `auto` | `auto`: run while no `role: hub` board is attached; `on`: always (and `device=hub` is always the fake); `off`: never |
 | `ESP32_FAKE_HUB_PORT` | `8092` | HTTP port |
 | `ESP32_FAKE_HUB_BIND` | `0.0.0.0` | listen address (LAN on purpose: the sensor board connects over Wi-Fi) |
-| `ESP32_FAKE_HUB_ADDR` | `192.168.125.20` | the address advertised over mDNS and reported as the server's `ip`. Hard-coded (no DHCP auto-detect): update `FAKE_HUB_DEFAULT_ADDR` in `fake_hub.py` or set this variable to your host's IP |
+| `ESP32_FAKE_HUB_ADDR` | `FAKE_HUB_DEFAULT_ADDR` in `fake_hub.py` | the IPv4 address advertised over mDNS and reported as the server's `ip`. Hard-coded (no DHCP auto-detect) and set for the maintainer's network: **set this variable to your host's IP** (e.g. `192.168.1.10` — an example address; use your own), or edit the constant |
 | `ESP32_FAKE_HUB_MQTT_PORT` | `1883` | MQTT broker port (listens on `ESP32_FAKE_HUB_BIND`); `0` = any free port, `off` = no broker |
 
 Building and flashing boards (see below):
@@ -152,10 +154,28 @@ Building and flashing boards (see below):
 | `ESP32_FIRMWARE_SRC` | `firmware/` next to `esp32_plugin.py` | the firmware flake `flash` builds (a read-only Nix store copy works: it is used as a `path:` flake) |
 | `ESP32_NIX` | `nix` on `PATH`, then the standard install locations | the nix command line for those builds |
 
-Every environment variable is listed at the top of `esp32_plugin.py`, including
-`ESP32_LOCK_DIR` (default `/tmp/mt-esp32-locks`) and `ESP32_ROLE_CACHE`
-(default `/tmp/mt-esp32-roles.json`) — the board-ownership files **shared**
-with the ESP32-SENSOR plugin: keep both plugins' settings of them in sync.
+The plugin API, serial ports and flashing:
+
+| Variable | Default | |
+|---|---|---|
+| `PLUGIN_BIND` | `127.0.0.1` | plugin API listen address; anything but loopback needs `PLUGIN_TOKEN` (see below) |
+| `PLUGIN_PORT` | `8093` | plugin API port |
+| `PLUGIN_TOKEN` | (none) | required as `X-Plugin-Token` on every request but `GET /health`; mandatory (at least 16 characters) off loopback |
+| `PLUGIN_UPLOAD_DIR` | `<tmp>/mt-plugin-uploads` | where `POST /uploads` unpacks zips |
+| `PLUGIN_ACCESS_LOG` | (off) | any value: log every HTTP request |
+| `ESP32_PORTS` | the OS's USB serial globs (`DEFAULT_GLOBS` in `esp32_plugin.py`) | comma-separated serial ports or globs to use |
+| `ESP32_BAUD` | `115200` | console baud rate (ignored on a native USB-Serial-JTAG port) |
+| `ESP32_FLASH_BAUD` | `460800` | esptool baud rate (ignored on a native port) |
+| `ESPTOOL` | `esptool` on `PATH`, else `<this python> -m esptool` | the esptool command |
+| `ESP32_READY_TIMEOUT_S` | `20` | how long to wait for `@mt - ready` after a reset or flash |
+| `ESP32_USJ_REAPPEAR_S` | `10` | how long a native USB-Serial-JTAG node may take to come back after a chip reset |
+| `ESP32_FIRMWARE_ROOT` | the working directory | relative `firmware_dir` values resolve against it |
+| `ESP32_FIRMWARE_ROOTS` | (none) | extra `:`-separated directories a `firmware_dir` may point into |
+| `ESP32_LOCK_DIR` | `/tmp/mt-esp32-locks` | per-node console-lock files, **shared** with the ESP32-SENSOR plugin |
+| `ESP32_ROLE_CACHE` | `/tmp/mt-esp32-roles.json` | board-role cache, **shared** with the ESP32-SENSOR plugin |
+
+Keep both plugins' `ESP32_LOCK_DIR` and `ESP32_ROLE_CACHE` in sync: they are the
+board-ownership protocol between the two processes.
 
 ### Network access and the token
 
@@ -174,10 +194,26 @@ curl -s -H "X-Plugin-Token: $PLUGIN_TOKEN" http://<plugin-host>:8093/devices
 
 With a token set, every request except `GET /health` needs the
 `X-Plugin-Token` header (401 otherwise); on loopback the token is optional and,
-when set, enforced the same way. The viewer keeps each plugin's token in
-**Settings → Device Plugins** (MonkeyTester PR in progress; until it lands, the
-viewer's `PLUGIN_TOKEN` / `MT_PLUGIN_TOKEN_<NAME>` environment). There is no
+when set, enforced the same way. The viewer keeps each plugin's token as the
+plugin's **pairing token** on its **/plugins** page (see
+[Pointing MonkeyTester at it](#pointing-monkeytester-at-it)). There is no
 TLS: use a VPN or Tailscale to reach the plugin across untrusted networks.
+
+### HTTP routes
+
+The plugin API (`PLUGIN_API.md` in MonkeyTester, contract
+`monkeytester-plugin` version 1) on :8093:
+
+| Route | What |
+|---|---|
+| `GET /health` | contract, plugin name (`ESP32-SERVER`) and version, device count, capabilities (`events`, `uploads`), `docs`; no token needed |
+| `GET /devices` | the hub boards and the fake server |
+| `GET /actions` | the actions with their parameter schemas ([ACTIONS.md](ACTIONS.md)) |
+| `POST /jobs`, `GET /jobs/<id>?wait=<0-60 s>`, `POST /jobs/<id>/cancel` | run an action as a job |
+| `GET /events` | server-sent device events |
+| `POST /uploads` | upload a zipped firmware build; answers `upload:<id>` for `firmware_dir` |
+| `GET /config` | the hub boards' running network settings (read-only; [Build and flash a board](#build-and-flash-a-board)) |
+| `GET /docs` | this README as HTML |
 
 ### Documentation page
 
@@ -238,6 +274,13 @@ journalctl --user -u monkeytester-esp32-server -f
 
 ### Pointing MonkeyTester at it
 
+On the viewer's **/plugins** page, under **Test Plugins**, use the **Add** row:
+the plugin's address (`http://<plugin-host>:8093`) and, if the plugin has one,
+its token as the pairing token. The row takes its name, `ESP32-SERVER`, from
+the plugin's `GET /health`. Add the ESP32-SENSOR plugin (`:8091`) the same way.
+The viewer's older `MT_PLUGINS` environment variable is still read, but only
+imported once at viewer start:
+
 ```bash
 MT_PLUGINS=ESP32-SENSOR=http://<plugin-host>:8091,ESP32-SERVER=http://<plugin-host>:8093
 ```
@@ -275,17 +318,21 @@ change them**:
 - `flash` without `firmware_dir` builds the bundled firmware with the settings
   the step gives. Keys a step leaves out come from the plugin's **stored
   values**: the six values of the last bundled-firmware `flash` that passed
-  (before the first one: the firmware's Kconfig defaults,
-  `firmware/main/Kconfig.projbuild`: no Wi-Fi, `192.168.125.20/24`, gateway `.1`,
-  DNS `.9`).
+  (before the first one: the firmware's Kconfig defaults in
+  `firmware/main/Kconfig.projbuild`: no Wi-Fi and a fixed static address,
+  netmask `255.255.255.0`, gateway and DNS set for the maintainer's network —
+  pass your own `ip`, `gateway` and `dns`, or `ip=dhcp`, on the first flash).
 - A `wifi_password` left out keeps the stored password; `wifi_password=""` is an
   open network.
 - When the flash passes, the six values it baked in become the stored values.
   A `flash` with `firmware_dir` (a prebuilt firmware) leaves them alone.
 - `factory-reset` doesn't touch the network settings.
 
+Addresses in these examples (`192.168.1.x`) are examples only; use your own
+network's.
+
 ```
-ESP32-SERVER: flash ip=192.168.125.30                 # build firmware/ for the board's chip, flash it
+ESP32-SERVER: flash ip=192.168.1.30 gateway=192.168.1.1 dns=192.168.1.1   # build firmware/ for the board's chip, flash it
 ESP32-SERVER: flash ip=dhcp wifi_ssid=MyNet           # the stored password, DHCP
 ESP32-SERVER: flash variant=release wifi_ssid=MyNet   # a release build (no MT control)
 ```
@@ -305,7 +352,7 @@ job's `params` show it as `***`.
 ```bash
 curl -s localhost:8093/config          # every hub board's running settings, read live
 curl -s -X POST localhost:8093/jobs -H 'Content-Type: application/json' \
-  -d '{"device":"<mac>","action":"flash","params":{"ip":"192.168.125.30"},"timeout_ms":900000}'
+  -d '{"device":"<mac>","action":"flash","params":{"ip":"192.168.1.30"},"timeout_ms":900000}'
 ```
 
 `GET /config` answers `{"device_config":true,"settings":[…],"variants":["release-test","release"],
@@ -333,7 +380,7 @@ In short:
   it, or takes a prebuilt ESP-IDF build directory — e.g. the `result/` of
   `nix build ./firmware#firmware-c3-release-test`.
 - **expect** is a relay on a board (the rule language belongs to the firmware,
-  its `docs/server-protocol.md` + `docs/mt-control.md`); on the fake
+  its `firmware/docs/server-protocol.md` + `firmware/docs/mt-control.md`); on the fake
   server the plugin applies the hub rule language itself, including the
   `mqtt …` directives that drive the app's live feed (broker down, publishing
   frozen, a topic's payload replaced, a `sequence` of readings).
@@ -343,8 +390,10 @@ In short:
   network settings are the flashed ones and stay).
 
 Job outcomes follow the contract: `passed`; `failed` when the board rejected a
-rule or didn't answer over MT control; `timeout`; `error` when the plugin
-itself couldn't do it (bad firmware dir, build failure, esptool failure, port gone).
+rule, didn't answer over MT control, isn't on the network (`expect`) or didn't
+come back ready; `timeout`; `error` when the plugin itself couldn't do it (bad
+firmware dir, build failure, esptool failure, port gone). Codes:
+[ACTIONS.md → Failure codes](ACTIONS.md#failure-codes).
 
 ## Layout
 
@@ -359,4 +408,6 @@ itself couldn't do it (bad firmware dir, build failure, esptool failure, port go
 | `fake_hub.py` | The fake server: hub HTTP API, MQTT topics and `mqtt` directives, registry/history, rule language, mDNS |
 | `fake_mqtt.py` | The fake server's MQTT 3.1.1 broker (standard library; the hub is its only publisher) |
 | `board.py` | One board on one serial port: its transport (`port_kind`: UART bridge or native USB-Serial-JTAG), reader thread, MT control, reset |
-| `tests/` | Contract and action tests with fake boards (`fake_board.py`) and the fake server; `test_hub.py` covers the server roles, the fake server and the split ownership; `test_mqtt.py` the MQTT feed and directives through a real client (`mqtt_client.py`); `test_device_config.py` building and flashing with `fake_nix.py`, the stored values, and `GET /config` |
+| `tests/` | Contract and action tests with fake boards (`fake_board.py`) and the fake server; `test_hub.py` covers the server roles, the fake server and the split ownership; `test_mqtt.py` the MQTT feed and directives through a real client (`mqtt_client.py`); `test_device_config.py` building and flashing with `fake_nix.py`, the stored values, and `GET /config`; `test_fake_hub_addr.py` the fake server's advertised address; `test_security.py` the bind/token policy and validators; `test_docs_page.py` the `/docs` renderer |
+| `docs/firmware-config.md` | The network-settings spec: Build & Flash is the only save, `GET /config` |
+| `packaging/` | The systemd user unit and the macOS LaunchAgent |

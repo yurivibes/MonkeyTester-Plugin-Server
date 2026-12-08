@@ -1,9 +1,8 @@
 # MT control protocol (proto 4) — server
 
 Test builds of the server (`CONFIG_MT_CONTROL=y`, on in every `…-test` flake
-package) let a test harness — the
-[MonkeyTester-Esp32](http://192.168.125.70:3000/blackjackfruit/MonkeyTester-Esp32)
-plugin — tell the server **how to answer the app** (and the sensors) — over HTTP and
+package) let a test harness — the `ESP32-SERVER` plugin in this repo's root
+(MonkeyTester-Plugin-Server) — tell the server **how to answer the app** (and the sensors) — over HTTP and
 over its MQTT broker. Before an
 app test checks a screen, it loads a few response rules ("answer
 `GET /devices` with 500"), and the server's HTTP server answers by those rules
@@ -31,7 +30,8 @@ the values the firmware was built with.
   - `@mt <id> err {"error":"<message>"}`
 - Unsolicited: `@mt - ready <status-json>` once at boot, after the HTTP
   server and Wi-Fi have been started. Its `"role":"server"` is how the plugin
-  tells the server from a sensor (`device=server`).
+  tells the server from a sensor (`device=server` / `device=hub`; the plugin
+  reports it as role `hub`).
 - Request lines are at most 320 bytes; longer ones get `err` (room for a
   `rule mqtt payload` with a 63-byte topic and a 200-byte body).
 
@@ -56,7 +56,7 @@ message saying what is wrong.
 
 ```json
 {"proto":4,"role":"server","device":"tsserver-1a2b3c","mac":"aa:bb:cc:1a:2b:3c",
- "ip":"192.168.125.20","ssid":"MyNet","rules":0,"sensors":2,
+ "ip":"192.168.1.20","ssid":"MyNet","rules":0,"sensors":2,
  "time_synced":true,"wifi":"on","ip_mode":"static","mqtt":"on","mqtt_publish":"on",
  "mqtt_port":1883,"mqtt_clients":1,"mqtt_state":"listening"}
 ```
@@ -90,20 +90,21 @@ plugin's `flash` does both). `config get` reads them.
 | `dns` | dotted quad, or empty (= the gateway) | `SERVER_STATIC_DNS` |
 
 A dotted quad is four decimal numbers 0-255 without leading zeros
-(`192.168.125.20`). Build-time defaults: no Wi-Fi, `192.168.125.20`,
-`255.255.255.0`, gateway `192.168.125.1`, DNS `192.168.125.9`. The plugin checks
+(`192.168.1.20`). Build-time defaults (`main/Kconfig.projbuild`): no Wi-Fi and
+a fixed static address with netmask `255.255.255.0`, gateway and DNS, set for
+the maintainer's network. The plugin checks
 every value with these rules before it builds (`device_config.py`, the same
 checks as `mt_cfg_validate` in `main/mt_config.c`).
 
 - `config get`:
 
   ```json
-  {"config":{"wifi_ssid":"MyNet","ip":"192.168.125.20","netmask":"255.255.255.0",
-             "gateway":"192.168.125.1","dns":"192.168.125.9"},
+  {"config":{"wifi_ssid":"MyNet","ip":"192.168.1.20","netmask":"255.255.255.0",
+             "gateway":"192.168.1.1","dns":"192.168.1.1"},
    "password_set":true}
   ```
 
-  `config` is the values the board runs with, `password_set` whether the
+  (Example addresses.) `config` is the values the board runs with, `password_set` whether the
   password is not empty. The password is never sent back. `ip` reads `dhcp`
   for DHCP, also when the build-time static address is empty.
 - Errors (`err {"error":"…"}`): `expected config get` (any other subcommand,
@@ -182,15 +183,17 @@ wifi off      # leave the network and stop re-associating
 wifi on
 ```
 
-The sensor's `report` and `temp` directives are rejected.
+The sensor's `report` and `temp` directives are rejected, and so is the fake
+server's `clock` directive (a board keeps its SNTP clock). The fake server has
+no `wifi` directive and no `DELETE` rules.
 
 ### MQTT (the live feed: time + temperatures, server-protocol.md 4a)
 
 The embedded MQTT broker (TCP port `CONFIG_SERVER_MQTT_PORT`, default 1883,
 TXT `mqtt=`) is part of the test builds only, like the rest of MT control;
 release firmware has no broker. Grammar, topic checks, error messages and
-semantics are the fake server's (`fake_hub.py`, `_mqtt_directive` /
-`_republish`), so the same test lines work on both.
+semantics are the fake server's (`fake_hub.py` in this repo's root,
+`_mqtt_directive` / `_republish`), so the same test lines work on both.
 
 ```
 mqtt off                          # broker drops every client and refuses new ones

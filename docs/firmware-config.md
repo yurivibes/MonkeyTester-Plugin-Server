@@ -29,8 +29,9 @@ with MT `config set`).
 | `gateway` | default route | `SERVER_STATIC_GATEWAY` |
 | `dns` | resolver (empty = gateway) | `SERVER_STATIC_DNS` |
 
-Kconfig defaults (used for a key never stored): no Wi-Fi, `192.168.125.20/24`,
-gateway `.1`, DNS `.9`. The password is never sent back over serial or HTTP:
+Kconfig defaults (used for a key never stored; `firmware/main/Kconfig.projbuild`):
+no Wi-Fi and a fixed static address with netmask `255.255.255.0`, gateway and
+DNS, set for the maintainer's network. The password is never sent back over serial or HTTP:
 reads return only `password_set: true|false`. The plugin checks every value
 with the firmware's own rules (`device_config.py` = `mt_cfg_validate` in
 `firmware/main/mt_config.c`) before it builds.
@@ -86,7 +87,7 @@ with the firmware's own rules (`device_config.py` = `mt_cfg_validate` in
 
 ### `GET /config`
 
-Same auth as every route but `/health`.
+Same auth as every route but `/health`. Addresses below are examples only.
 
 ```json
 {"device_config": true,
@@ -94,8 +95,8 @@ Same auth as every route but `/health`.
  "variants": ["release-test","release"],
  "boards": [{"mac":"7c:df:a1:a4:8f:44","device":"tsserver-a48f44","chip":"ESP32-C3",
              "port":"/dev/serial/by-id/…","fake":false,
-             "config":{"wifi_ssid":"HoneyPot","ip":"192.168.125.20","netmask":"255.255.255.0",
-                       "gateway":"192.168.125.1","dns":"192.168.125.9"},
+             "config":{"wifi_ssid":"HoneyPot","ip":"192.168.1.20","netmask":"255.255.255.0",
+                       "gateway":"192.168.1.1","dns":"192.168.1.1"},
              "password_set":true,"error":null}]}
 ```
 
