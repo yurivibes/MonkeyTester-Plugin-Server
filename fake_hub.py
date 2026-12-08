@@ -2,7 +2,7 @@
 
 When no hub board (`role: hub`) is attached, `device=hub` resolves to this
 object. It implements the hub protocol (the server firmware's
-docs/hub-protocol.md) sections 1-4 -- mDNS advertisement, `POST /report`, the
+firmware/docs/server-protocol.md) sections 1-4 -- mDNS advertisement, `POST /report`, the
 registry/history and the app API -- plus the hub's rule language from
 section 6, so a test runs unchanged against the fake and a real hub. Section
 4a, the live MQTT feed (server time every second + temperatures), is served by an in-process broker (fake_mqtt.py)

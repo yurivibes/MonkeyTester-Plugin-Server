@@ -8,7 +8,7 @@
  * DHCP when an association gets no lease. Power save is off: the server is
  * a server.
  *
- * Addressing: a fixed IPv4 address (`ip`, default 192.168.125.20, with
+ * Addressing: a fixed IPv4 address (`ip`, default CONFIG_WIFI_STATIC_IP, with
  * netmask/gateway/DNS) unless `ip` is "dhcp" (CONFIG_WIFI_STATIC_IP empty),
  * in which case the station uses DHCP.
  */

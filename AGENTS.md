@@ -3,8 +3,8 @@
 ## Purpose
 The `ESP32-SERVER` device plugin for MonkeyTester: owns the `role: hub`
 ("server") ESP32 boards on its host, builds and flashes their firmware, drives
-them over the MT control serial protocol, and runs the fake software server (:8092, mDNS `tshub-fake`) while no
-hub board is attached. The server FIRMWARE lives in this repo too, in
+them over the MT control serial protocol, and runs the fake software server
+(HTTP :8092, MQTT broker :1883, mDNS `tshub-fake`) while no hub board is attached. The server FIRMWARE lives in this repo too, in
 `firmware/` (ESP-IDF, C, its own Nix subflake, docs and host tests; see
 `firmware/README.md`). The sibling ESP32-SENSOR plugin owns the sensor boards.
 See README.md.
@@ -67,8 +67,10 @@ anything; that section is the single source for them. In short:
   sensor plugin — don't move them back. The lock dir and role cache defaults
   (`/tmp/mt-esp32-locks`, `/tmp/mt-esp32-roles.json`) must match ESP32-SENSOR's
   exactly: they are the cross-process protocol.
-- **The fake server (`fake_hub.py`) is the one protocol exception:** it
-  implements server-protocol.md sections 1-4 and the server rule language itself.
+- **The fake server (`fake_hub.py`, `fake_mqtt.py`) is the one protocol exception:** it
+  implements server-protocol.md sections 1-4 and 4a (MQTT) and the server rule
+  language (including the `mqtt` directives) itself, plus the fake-only `clock`
+  directive.
   Change it only together with that spec, and keep it behaving like the hub
   firmware (tests must not change between the fake and a real hub).
 - **Two transports, one protocol.** A board is either on a CP2102N UART bridge
@@ -95,7 +97,7 @@ anything; that section is the single source for them. In short:
 - **Keep the user informed of user-relevant changes.** A change is user-relevant
   when it changes what a person running the plugin by hand does or sees: how to
   install, start, stop or restart it (systemd unit, LaunchAgent, `nix run`),
-  ports (8093 here, fake server 8092, mDNS `tshub-fake`), environment variables, board discovery and serial-port
+  ports (8093 here, fake server 8092 + MQTT 1883, mDNS `tshub-fake`), environment variables, board discovery and serial-port
   handling, the curl/HTTP commands in README.md, test step syntax (`ESP32-SERVER:
   …`), or required packages/groups (`dialout`). For every such
   change:
@@ -120,6 +122,16 @@ after every fake-esptool run). Test harnesses pin `lock_dir=""`/`role_cache=""`
 by default so the shared /tmp files are never touched; the ownership tests use
 a temp cache file with the real helpers. The fake-server tests bind 127.0.0.1
 on random ports and never touch real mDNS.
+
+## Keeping documentation up to date
+
+Documentation is part of every change, not a follow-up.
+
+- Any change to behavior, endpoints, request/response shapes, config keys, environment variables, ports, CLI flags, step syntax, setup or test commands must update the affected docs (README.md, ACTIONS.md, SECURITY.md, docs/firmware-config.md, firmware/README.md, firmware/docs/) in the same PR. A PR that changes such behavior without updating the docs is incomplete.
+- Before opening a PR, re-read the docs that cover the code you touched and fix anything that is now stale, including examples and tables.
+- Update this AGENTS.md yourself whenever the setup, test commands, workflow or project facts it states change. Do it as part of the change; never ask the user whether to update it.
+- In the PR description, list the doc files you updated, or say why no doc change was needed.
+- If the change affects anything the MonkeyTester website documentation describes (setup, ports, step syntax, plugins, security), add a "Website docs" line to the PR description naming what must change there; otherwise write "Website docs: no change".
 
 ## Hosting and review workflow
 This repo isn't tied to one code host: it can live on GitHub, Gitea/Forgejo, GitLab, Bitbucket or a

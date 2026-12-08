@@ -7,7 +7,8 @@ intended setting.
 
 ## Threat model
 
-- **Setting:** a home lab LAN (192.168.125.0/24), one user, the plugin and the
+- **Setting:** a home lab LAN (e.g. 192.168.1.0/24 — an example; yours will
+  differ), one user, the plugin and the
   MonkeyTester viewer on the same Linux host. The viewer reaches the plugin at
   `http://127.0.0.1:8093`.
 - **What an attacker on the LAN must not be able to do:** run plugin actions
@@ -54,9 +55,9 @@ The sibling plugin is MonkeyTester-Plugin-Esp32 (`ESP32-SENSOR`, :8091).
   `http(s)`, `mailto:` and `#` links; the page is served with
   `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; …`,
   `X-Content-Type-Options: nosniff` and `Cache-Control: no-store`.
-- The viewer stores each plugin's token in **Settings → Device Plugins**
-  (MonkeyTester PR in progress; until it lands the viewer still reads
-  `PLUGIN_TOKEN` / `MT_PLUGIN_TOKEN_<NAME>` from its environment). The token is
+- The viewer stores each plugin's token as its pairing token on the
+  **/plugins** page (older `PLUGIN_TOKEN` / `MT_PLUGIN_TOKEN_<NAME>` environment
+  values are imported once at viewer start). The token is
   stored in **plaintext at rest** on both sides (env/unit drop-in here, a 0600
   JSON file in the viewer).
 
@@ -86,8 +87,13 @@ The sibling plugin is MonkeyTester-Plugin-Esp32 (`ESP32-SENSOR`, :8091).
   → 413. Only `.bin` and `.json` files are written; other entries are skipped.
   The upload root is created `0700` and must be a real directory owned by the
   plugin's user. Uploads expire after an hour.
-- **Subprocesses:** esptool is the only one, always started with an argv list
-  (never a shell). Everything `flasher_args.json` (possibly uploaded) puts on
+- **Subprocesses:** esptool and, for `flash` without `firmware_dir`, `nix build`
+  of the bundled firmware (`path:<ESP32_FIRMWARE_SRC>#firmware-<target>-<variant>`,
+  the target from the board's chip and the variant from an allow-list). Both
+  are always started with an argv list (never a shell); the network settings
+  reach `nix build` only as `SERVER_*` environment variables, after the same
+  checks the firmware applies (`device_config.py`). `ESP32_NIX` comes from the
+  operator's environment and is trusted. Everything `flasher_args.json` (possibly uploaded) puts on
   its command line is allow-listed: chip (`esp32*`), reset modes, the
   `write_flash` options (`--flash_mode/size/freq`, compression), flash
   addresses, and image paths (relative `.bin` files that resolve inside the
@@ -152,7 +158,10 @@ directory.
   bound off loopback. For remote access use a VPN or Tailscale, not a
   port-forward.
 - **Plaintext secrets at rest:** the token lives in the unit/plist environment
-  here and in the viewer's settings file.
+  here and in the viewer's settings file. The server's Wi-Fi password is kept in
+  `build_defaults.json` in `ESP32_STATE_DIR` (mode 0600) and ends up in the
+  firmware build's `sdkconfig` in the Nix store, which local users can read. It
+  is never returned over HTTP (`password_set` only; `***` in job `params`).
 - **Tier 3 items** (not done): systemd sandboxing of the unit
   (`ProtectSystem=`, `PrivateTmp=` would break the shared `/tmp` protocol and
   need a coordinated change in both repos), TLS termination, rate limiting and
