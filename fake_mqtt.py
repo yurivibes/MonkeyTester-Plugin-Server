@@ -249,10 +249,11 @@ class _Client:
         elif ptype == UNSUBSCRIBE:
             if len(body) < 2:
                 raise ProtocolError("truncated UNSUBSCRIBE")
-            pid, i = body[:2], 2
+            pid, i, filters = body[:2], 2, []
             while i < len(body):
                 flt, i = _take_str(body, i)
-                self.filters.discard(flt)
+                filters.append(flt)
+            self.broker._unsubscribe(self, filters)
             self.send(packet(UNSUBACK, 0, pid))
         elif ptype == PUBLISH:
             # read-only API: acknowledge as required, then drop
@@ -397,6 +398,12 @@ class Broker:
             if c in self._clients:
                 self._clients.remove(c)
                 self.log(f"fake mqtt: client {c.client_id or '?'} left")
+
+    def _unsubscribe(self, c: _Client, filters: list) -> None:
+        # Under the lock: publish() iterates c.filters in another thread, and
+        # a set changing size mid-iteration raises there (RuntimeError).
+        with self._lock:
+            c.filters.difference_update(filters)
 
     def _subscribe(self, c: _Client, filters: list) -> None:
         with self._lock:
