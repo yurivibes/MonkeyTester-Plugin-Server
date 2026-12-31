@@ -97,7 +97,7 @@ from esp32_flash import (CHIP_RE, ESPTOOL_RESET_MODES, FLASH_ADDR_RE,  # noqa: F
                          find_flasher_args, run_tool)
 # The actions and GET /config are a mixin; their constants are re-exported.
 from esp32_actions import (CONFIG_GET_TIMEOUT_S, CONFIG_PROTO,  # noqa: F401
-                           READY_TIMEOUT_S, Esp32Actions)
+                           READY_TIMEOUT_S, Esp32Actions, _env_float)
 from fake_hub import FAKE_HUB_DEFAULT_BIND, FAKE_HUB_ID, MAC_RE, FakeHub  # noqa: F401
 from plugin_server import (Action, ActionError, ActionFailed, HttpError,  # noqa: F401
                            JobContext, Param, Plugin, PluginServer, Uploads)
@@ -113,7 +113,7 @@ RESCAN_S = 5.0
 FAKE_HUB_MODES = ("auto", "on", "off")
 IDENTIFY_WAIT_S = 3.0
 # A native USB-Serial-JTAG node vanishes and comes back after a chip reset.
-USJ_REAPPEAR_S = float(os.environ.get("ESP32_USJ_REAPPEAR_S", "10"))
+USJ_REAPPEAR_S = _env_float("ESP32_USJ_REAPPEAR_S", 10)
 PLUGIN_NAME = "ESP32-SERVER"
 PLUGIN_DEFAULT_PORT = 8093
 # The board roles this plugin owns. The firmware's status field says `hub`,

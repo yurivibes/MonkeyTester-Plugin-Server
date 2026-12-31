@@ -20,7 +20,17 @@ from esp32_flash import build_flash_argv, esptool_chip_argv, find_flasher_args, 
 from fake_hub import MAC_RE, FakeHub
 from plugin_server import Action, ActionError, ActionFailed, JobContext, Param
 
-READY_TIMEOUT_S = float(os.environ.get("ESP32_READY_TIMEOUT_S", "20"))
+
+def _env_float(name, default):
+    """Like esp32_plugin._env_int: an unset, empty or non-numeric value gives
+    the default (a float() at import time crashed the plugin's start)."""
+    try:
+        return float(os.environ.get(name) or default)
+    except ValueError:
+        return float(default)
+
+
+READY_TIMEOUT_S = _env_float("ESP32_READY_TIMEOUT_S", 20)
 # GET /config: how long each board gets to answer `config get`.
 CONFIG_GET_TIMEOUT_S = 2.0
 # Oldest MT control proto that answers `config get` (proto 3; read-only since

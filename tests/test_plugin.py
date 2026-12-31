@@ -845,6 +845,28 @@ class OpenErrorTests(unittest.TestCase):
         self.assertIsNone(plugin.device_error())
 
 
+class EnvFloatTests(unittest.TestCase):
+    """ESP32_READY_TIMEOUT_S / ESP32_USJ_REAPPEAR_S were float()ed at import
+    time: a typo in the service unit crashed the plugin with a traceback,
+    while the integer variables fall back to their defaults (_env_int)."""
+
+    def test_bad_values_fall_back_to_the_defaults(self):
+        import subprocess
+        env = dict(os.environ, ESP32_READY_TIMEOUT_S="20s", ESP32_USJ_REAPPEAR_S=" ")
+        out = subprocess.run(
+            [sys.executable, "-c", "import esp32_plugin as p; "
+             "print(p.READY_TIMEOUT_S, p.USJ_REAPPEAR_S)"],
+            cwd=os.path.dirname(HERE), env=env, capture_output=True, text=True,
+            timeout=60, check=False)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout.split(), ["20.0", "10.0"])
+
+    def test_good_values_are_used(self):
+        import esp32_actions
+        with unittest.mock.patch.dict(os.environ, {"X_TEST_F": "2.5"}):
+            self.assertEqual(esp32_actions._env_float("X_TEST_F", 9), 2.5)
+
+
 class JobRetentionTests(unittest.TestCase):
     """PLUGIN_API.md: finished jobs are kept for at least 10 minutes. Retention
     was counted from the job's creation, so a job that ran longer than
