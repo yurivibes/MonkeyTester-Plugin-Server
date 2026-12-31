@@ -699,5 +699,33 @@ class UsjTests(unittest.TestCase):
         self.assertEqual(self.b.id, "7c:df:a1:a4:8f:00")
 
 
+class KeepAliveTests(unittest.TestCase):
+    """A body the route doesn't read must not leak into the next request on a
+    keep-alive connection (MonkeyTester's plugin_client posts `{}` to cancel)."""
+
+    def setUp(self):
+        self.h = Harness()
+        self.addCleanup(self.h.close)
+
+    def test_unread_body_does_not_poison_the_next_request(self):
+        import http.client
+        jid = self.h.run("clear")["id"]
+        conn = http.client.HTTPConnection("127.0.0.1", self.h.server.port, timeout=10)
+        self.addCleanup(conn.close)
+        hdrs = {"Content-Type": "application/json"}
+        conn.request("POST", f"/jobs/{jid}/cancel", body=b"{}", headers=hdrs)
+        r = conn.getresponse()
+        self.assertEqual(r.status, 200)
+        self.assertEqual(json.loads(r.read())["job"]["id"], jid)
+        conn.request("GET", "/devices", body=b'{"x": 1}', headers=hdrs)  # body on a GET
+        r = conn.getresponse()
+        self.assertEqual(r.status, 200)
+        r.read()
+        conn.request("GET", "/health")
+        r = conn.getresponse()
+        self.assertEqual(r.status, 200)
+        self.assertEqual(json.loads(r.read())["contract"], "monkeytester-plugin")
+
+
 if __name__ == "__main__":
     unittest.main()

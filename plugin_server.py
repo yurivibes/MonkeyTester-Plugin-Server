@@ -652,12 +652,30 @@ def make_handler(plugin: Plugin, jobs: JobManager, token: str | None):
                 super().log_message(fmt, *args)
 
         # -- helpers --
+        def _discard_body(self) -> None:
+            """Consume a request body the route didn't read (e.g. `{}` on POST
+            /jobs/<id>/cancel, or a body on a GET). Left unread, it would be
+            parsed as the next request on this keep-alive connection. A body that
+            can't be taken (too big, chunked, bad length) closes the connection."""
+            if self._body_done or self.close_connection:
+                return
+            try:
+                self._body(MAX_JSON_BYTES)
+            except HttpError:
+                self.close_connection = True
+
+        def _end_headers(self) -> None:
+            if self.close_connection:
+                self.send_header("Connection", "close")
+            self.end_headers()
+
         def _send(self, status: int, payload) -> None:
+            self._discard_body()
             body = json.dumps(payload).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
+            self._end_headers()
             self.wfile.write(body)
 
         def _error(self, e: HttpError) -> None:
@@ -816,13 +834,14 @@ def make_handler(plugin: Plugin, jobs: JobManager, token: str | None):
             except (OSError, UnicodeDecodeError):
                 raise HttpError(404, "not_found", "no documentation (README.md missing)") from None
             body = docs_html(plugin.name, text, plugin.version)
+            self._discard_body()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Security-Policy", DOCS_CSP)
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
+            self._end_headers()
             self.wfile.write(body)
 
         def _events(self, query):
