@@ -495,6 +495,23 @@ class FakeHubApiTests(unittest.TestCase):
             self.assertIn("error", body)
         self.assertEqual(self.c.get("/devices"), (200, []))
 
+    def test_non_finite_temperatures_are_400(self):
+        # NaN / Infinity are not JSON, and 1e999 parses to inf: stored, they made
+        # every later GET /devices answer `NaN`/`Infinity`, which no JSON parser
+        # (the app's included) accepts.
+        good = json.dumps(report(mac="aa:00:00:00:00:01"))
+        for bad in ("NaN", "Infinity", "-Infinity", "1e999"):
+            raw = good.replace('"temperature_c": 21.5', '"temperature_c": ' + bad).encode()
+            self.assertIn(bad.encode(), raw)
+            code, body, _ = self.c.call("POST", "/report", raw=raw)
+            self.assertEqual(code, 400, bad)
+            self.assertIn("error", body)
+        code, text, _ = self.c.call("GET", "/devices")
+        self.assertEqual((code, text), (200, []))
+        # a big integer is still a number (and still valid JSON on the way out)
+        self.assertEqual(self.c.post_report(mac="aa:00:00:00:00:02", temp=10 ** 30)[0], 200)
+        self.assertEqual(self.c.get("/devices")[1][0]["temperature_c"], 10 ** 30)
+
     def test_online_rule(self):
         self.c.post_report(mac="aa:00:00:00:00:01", interval_s=3)   # online for 15 s
         self.c.post_report(mac="aa:00:00:00:00:02", interval_s=10)  # online for 30 s

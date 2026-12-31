@@ -24,6 +24,7 @@ connection has a socket timeout. See SECURITY.md.
 from __future__ import annotations
 
 import json
+import math
 import re
 import socket
 import threading
@@ -779,8 +780,10 @@ class FakeHub:
         if len(raw) > MAX_REPORT_BYTES:
             return 400, {"error": f"body too large (max {MAX_REPORT_BYTES} bytes)"}
         try:
-            r = json.loads(raw)
-        except (json.JSONDecodeError, UnicodeDecodeError):
+            # NaN/Infinity are not JSON (the firmware's parser refuses them too):
+            # stored, they would make every later /devices answer invalid JSON.
+            r = json.loads(raw, parse_constant=_no_json_constant)
+        except ValueError:  # JSONDecodeError, UnicodeDecodeError, NaN/Infinity
             return 400, {"error": "body is not JSON"}
         err = _validate_report(r)
         if err:
@@ -882,6 +885,10 @@ class FakeHub:
                 .replace("{ts_ms}", str(int(self.now_wall() * 1000))))
 
 
+def _no_json_constant(name: str):
+    raise ValueError(f"{name} is not JSON")
+
+
 def _validate_report(r) -> str | None:
     if not isinstance(r, dict):
         return "body must be a JSON object"
@@ -901,7 +908,8 @@ def _validate_report(r) -> str | None:
     if "temperature_c" not in r:
         return "missing temperature_c"
     t = r["temperature_c"]
-    if t is not None and (isinstance(t, bool) or not isinstance(t, (int, float))):
+    if t is not None and (isinstance(t, bool) or not isinstance(t, (int, float))
+                          or (isinstance(t, float) and not math.isfinite(t))):
         return "temperature_c must be a number or null"
     if r["ok"] and t is None:
         return "temperature_c is null but ok is true"
