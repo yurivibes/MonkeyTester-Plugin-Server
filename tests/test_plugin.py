@@ -768,6 +768,34 @@ class BoardReplyTests(unittest.TestCase):
         self.assertEqual(self.b._replies, {})
 
 
+class FlashAddressTests(unittest.TestCase):
+    """A decimal flash address with a leading zero ("0100") passed
+    FLASH_ADDR_RE but int(addr, 0) refuses it: build_flash_argv raised a bare
+    ValueError while sorting the images, so a flasher_args.json from an upload
+    crashed the job as an internal plugin error instead of bad_firmware."""
+
+    def _args(self, build, addrs):
+        with open(os.path.join(build, "flasher_args.json")) as f:
+            args = json.load(f)
+        files = list(args["flash_files"].values())
+        args["flash_files"] = dict(zip(addrs, files))
+        return args
+
+    def test_leading_zero_decimal_is_bad_firmware(self):
+        build = make_result_build(tempfile.mkdtemp())
+        args = self._args(build, ["0", "0100", "65536"])
+        with self.assertRaises(plugin_server.ActionError) as cm:
+            esp32_plugin.build_flash_argv("/dev/ttyUSB0", build, args, 460800, False)
+        self.assertEqual(cm.exception.code, "bad_firmware")
+
+    def test_plain_decimal_and_hex_still_work(self):
+        build = make_result_build(tempfile.mkdtemp())
+        args = self._args(build, ["0", "32768", "0x10000"])
+        argv = esp32_plugin.build_flash_argv("/dev/ttyUSB0", build, args, 460800, False)
+        self.assertEqual([a for a in argv if a in ("0", "32768", "0x10000")],
+                         ["0", "32768", "0x10000"])
+
+
 class JobRetentionTests(unittest.TestCase):
     """PLUGIN_API.md: finished jobs are kept for at least 10 minutes. Retention
     was counted from the job's creation, so a job that ran longer than

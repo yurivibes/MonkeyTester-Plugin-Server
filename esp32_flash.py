@@ -60,7 +60,8 @@ WRITE_FLASH_OPTIONS = frozenset({
     "--flash_mode", "--flash-mode", "--flash_size", "--flash-size", "--flash_freq",
     "--flash-freq", "--compress", "-z", "--no-compress", "-u"})
 WRITE_FLASH_VALUE_RE = re.compile(r"^[A-Za-z0-9_.]{1,32}$")
-FLASH_ADDR_RE = re.compile(r"^(0x[0-9a-fA-F]{1,8}|[0-9]{1,10})$")
+# Decimal without a leading zero: int(addr, 0) (here and in esptool) refuses "0100".
+FLASH_ADDR_RE = re.compile(r"^(0x[0-9a-fA-F]{1,8}|0|[1-9][0-9]{0,9})$")
 
 
 def _bad_firmware(msg: str) -> ActionError:
