@@ -167,6 +167,12 @@ class Uploads:
         p = os.path.join(self.root, uid)
         if not os.path.isdir(p):
             raise HttpError(400, "bad_request", f"upload {ref!r} doesn't exist (expired?)")
+        try:
+            # The TTL counts from the last use: a job may run up to MAX_TIMEOUT_MS (1 h),
+            # and the prune of a later POST /uploads must not delete its files mid-job.
+            os.utime(p)
+        except OSError:
+            pass
         return p
 
 

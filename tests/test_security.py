@@ -17,6 +17,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import zipfile
 from unittest import mock
@@ -320,6 +321,18 @@ class UploadTests(unittest.TestCase):
         os.utime(keep, (0, 0))
         self.assertEqual(self.upload(zip_bytes([("app.bin", b"\0")]))[0], 201)  # prunes
         self.assertTrue(os.path.isfile(os.path.join(keep, "todo.txt")))
+
+    def test_upload_in_use_is_not_pruned(self):
+        # Before: an upload nearly an hour old, taken by a flash job, was deleted by the
+        # next POST /uploads while the job (timeout up to 1 h) still read it.
+        self.own_root()
+        code, r = self.upload(zip_bytes([("app.bin", b"\0")]))
+        self.assertEqual(code, 201, r)
+        aged = time.time() - ps.UPLOAD_TTL_S - 5
+        os.utime(r["path"], (aged, aged))
+        self.assertEqual(self.h.plugin.resolve_path(r["upload"]), r["path"])  # a job starts
+        self.assertEqual(self.upload(zip_bytes([("app.bin", b"\0")]))[0], 201)  # prunes
+        self.assertTrue(os.path.isdir(r["path"]))
 
 
 class ValidatorTests(unittest.TestCase):
