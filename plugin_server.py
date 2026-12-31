@@ -180,7 +180,10 @@ class Plugin:
 
     def __init__(self):
         self.events = EventBus()
-        self.uploads = Uploads()
+        # PLUGIN_UPLOAD_DIR here, not after the fact: the default dir is never
+        # touched when it is set (a default owned by another user, or a
+        # symlink, makes Uploads() refuse and the plugin could not start).
+        self.uploads = Uploads(os.environ.get("PLUGIN_UPLOAD_DIR") or None)
 
     def actions(self) -> dict:  # name -> Action
         raise NotImplementedError

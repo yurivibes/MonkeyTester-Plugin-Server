@@ -796,6 +796,24 @@ class FlashAddressTests(unittest.TestCase):
                          ["0", "32768", "0x10000"])
 
 
+class UploadDirTests(unittest.TestCase):
+    """PLUGIN_UPLOAD_DIR is used without touching the default upload dir.
+    Plugin.__init__ always created <tmp>/mt-plugin-uploads first; when that
+    dir was another user's (or a symlink) Uploads() raised and the plugin
+    could not start, although the error itself says to set PLUGIN_UPLOAD_DIR."""
+
+    def test_env_dir_wins_over_a_broken_default(self):
+        fake_tmp = tempfile.mkdtemp()
+        os.symlink(tempfile.mkdtemp(), os.path.join(fake_tmp, "mt-plugin-uploads"))
+        mine = os.path.join(tempfile.mkdtemp(), "uploads")
+        with unittest.mock.patch.dict(os.environ, {"PLUGIN_UPLOAD_DIR": mine}), \
+                unittest.mock.patch.object(plugin_server.tempfile, "gettempdir",
+                                           return_value=fake_tmp):
+            h = Harness(state_dir=tempfile.mkdtemp())
+        self.addCleanup(h.close)
+        self.assertEqual(h.plugin.uploads.root, mine)
+
+
 class JobRetentionTests(unittest.TestCase):
     """PLUGIN_API.md: finished jobs are kept for at least 10 minutes. Retention
     was counted from the job's creation, so a job that ran longer than

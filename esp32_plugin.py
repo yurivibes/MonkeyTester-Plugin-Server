@@ -166,7 +166,7 @@ class Esp32Plugin(Esp32Actions, Plugin):
                  fake_hub_address=None, mdns_advertiser=None, log=None,
                  lock_dir=None, role_cache=None, fake_mqtt_port=None,
                  state_dir=None, firmware_src=None):
-        super().__init__()
+        super().__init__()  # sets self.uploads (PLUGIN_UPLOAD_DIR or the default)
         # The plugin's own state (stored settings, build out-links) and the
         # bundled firmware `flash` builds when it gets no firmware_dir.
         self.state_dir = state_dir or os.environ.get("ESP32_STATE_DIR") or _default_state_dir()
@@ -175,8 +175,6 @@ class Esp32Plugin(Esp32Actions, Plugin):
         self.stored = dc.StoredSettings(
             self.state_dir, os.path.join(self.firmware_src, "main", "Kconfig.projbuild"))
         self._build_lock = threading.Lock()  # one nix build at a time
-        if os.environ.get("PLUGIN_UPLOAD_DIR"):
-            self.uploads = Uploads(os.environ["PLUGIN_UPLOAD_DIR"])
         self.port_specs = ports if ports is not None else self._default_port_specs()
         self.baud = baud or _env_int("ESP32_BAUD", 115200)
         self.flash_baud = flash_baud or _env_int("ESP32_FLASH_BAUD", 460800)
