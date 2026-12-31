@@ -768,6 +768,33 @@ class BoardReplyTests(unittest.TestCase):
         self.assertEqual(self.b._replies, {})
 
 
+class JobRetentionTests(unittest.TestCase):
+    """PLUGIN_API.md: finished jobs are kept for at least 10 minutes. Retention
+    was counted from the job's creation, so a job that ran longer than
+    JOB_RETENTION_S (timeout_ms allows an hour, e.g. a slow bundled build) was
+    pruned by the next POST /jobs right after finishing: GET /jobs/<id> 404."""
+
+    def setUp(self):
+        self.h = Harness()
+        self.addCleanup(self.h.close)
+
+    def test_a_long_job_is_kept_after_it_finishes(self):
+        jid = self.h.run("clear")["id"]
+        # It started 16 minutes ago and has just finished.
+        self.h.server.jobs._jobs[jid].created_monotonic -= plugin_server.JOB_RETENTION_S + 60
+        self.h.run("clear")  # the next POST /jobs prunes
+        code, job = self.h.call("GET", f"/jobs/{jid}")
+        self.assertEqual((code, job.get("state")), (200, "passed"), job)
+
+    def test_old_finished_jobs_are_still_pruned(self):
+        jid = self.h.run("clear")["id"]
+        j = self.h.server.jobs._jobs[jid]
+        j.created_monotonic -= plugin_server.JOB_RETENTION_S + 60
+        j.finished_monotonic -= plugin_server.JOB_RETENTION_S + 1
+        self.h.run("clear")
+        self.assertEqual(self.h.call("GET", f"/jobs/{jid}")[0], 404)
+
+
 class KeepAliveTests(unittest.TestCase):
     """A body the route doesn't read must not leak into the next request on a
     keep-alive connection (MonkeyTester's plugin_client posts `{}` to cancel)."""

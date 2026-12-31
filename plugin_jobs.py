@@ -126,6 +126,7 @@ class Job:
     log: deque = field(default_factory=lambda: deque(maxlen=JOB_LOG_LINES))
     ctx: JobContext | None = None
     created_monotonic: float = field(default_factory=time.monotonic)
+    finished_monotonic: float | None = None  # retention counts from here
     secret: tuple = ()
 
     def to_json(self):
@@ -167,6 +168,7 @@ class JobManager:
                 setattr(job, k, v)
             if state in TERMINAL_STATES:
                 job.finished_ms = now_ms()
+                job.finished_monotonic = time.monotonic()
                 if job.device and self._busy.get(job.device) == job.id:
                     del self._busy[job.device]
             self._cond.notify_all()
@@ -174,9 +176,12 @@ class JobManager:
         self.events.publish(job.device, "job", snapshot)
 
     def _prune(self) -> None:
+        # Kept JOB_RETENTION_S after they *finished* (PLUGIN_API.md keeps
+        # finished jobs at least 10 minutes), however long they ran.
         cutoff = time.monotonic() - JOB_RETENTION_S
         for jid in [j.id for j in self._jobs.values()
-                    if j.state in TERMINAL_STATES and j.created_monotonic < cutoff]:
+                    if j.state in TERMINAL_STATES
+                    and (j.finished_monotonic or j.created_monotonic) < cutoff]:
             del self._jobs[jid]
 
     def is_busy(self, device_id: str) -> bool:
