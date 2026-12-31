@@ -622,7 +622,12 @@ class Esp32Plugin(Plugin):
             self._boards.pop(b.port, None)
             self._boards[port] = b
         self._drop_lock(b.port)  # release the old node's lock
-        if fd is not False:
+        if fd is None and self.lock_dir:
+            # A node found after esptool's reset (_reopen_after_tool) comes
+            # without a lock: take it, or the board's console would be left
+            # unlocked for the sibling plugin.
+            fd = try_lock_port(self.lock_dir, port)
+        if fd is not None and fd is not False:
             self._port_locks[port] = fd
         b.rebind(port)
 

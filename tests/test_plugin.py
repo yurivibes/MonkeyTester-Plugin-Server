@@ -699,6 +699,30 @@ class UsjTests(unittest.TestCase):
         self.assertEqual(self.b.id, "7c:df:a1:a4:8f:00")
 
 
+class UsjLockTests(unittest.TestCase):
+    """The console lock follows a native board to the node it reappears on
+    after esptool's reset; it used to be released and never taken again (the
+    port map held None for the new node)."""
+
+    def test_the_lock_moves_with_the_node(self):
+        lock_dir = tempfile.mkdtemp()
+        h = UsjHarness(lock_dir=lock_dir)
+        self.addCleanup(h.close)
+        b = h.plugin.boards()[0]
+        self.assertIsNone(esp32_plugin.try_lock_port(lock_dir, "/dev/ttyACM9"))  # ours
+        job = h.run("reset")
+        self.assertEqual(job["state"], "passed", job)
+        self.assertEqual(b.port, "/dev/ttyACM10")
+        self.assertIsInstance(h.plugin._port_locks.get("/dev/ttyACM10"), int)
+        self.assertNotIn("/dev/ttyACM9", h.plugin._port_locks)
+        # another process (here: another open file) can't take the new node...
+        self.assertIsNone(esp32_plugin.try_lock_port(lock_dir, "/dev/ttyACM10"))
+        # ...but the old one is free again
+        fd = esp32_plugin.try_lock_port(lock_dir, "/dev/ttyACM9")
+        self.assertIsInstance(fd, int)
+        os.close(fd)
+
+
 class BoardReplyTests(unittest.TestCase):
     """`@mt <id> ok|err` replies are kept only for a request still waiting: a
     reply that arrives after its request timed out (a slow board) used to stay
