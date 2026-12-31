@@ -609,6 +609,16 @@ class FakeHubRuleTests(unittest.TestCase):
         self.hub.add_rule("POST /report -> normal")
         self.assertEqual(self.c.post_report()[0], 200)
 
+    def test_a_path_may_contain_an_arrow(self):
+        # The firmware tokenizes `<METHOD> <path> -> <response>`: the path is one
+        # token, `->` the next. Splitting the line at the first `->` cut the
+        # path short and refused a rule the board accepts.
+        self.assertEqual(self.hub.add_rule("GET /a->b -> 503 busy"), 1)
+        self.assertEqual(self.c.call("GET", "/a->b"), (503, "busy", "text/plain"))
+        self.assertEqual(self.hub.rules(), {"GET /a->b": "503 busy"})
+        self.hub.add_rule("GET /a->b -> normal")
+        self.assertEqual(self.hub.rules(), {})
+
     def test_method_rule_wins_over_any(self):
         self.hub.add_rule("ANY /devices -> 500")
         self.assertEqual(self.c.get("/devices")[0], 500)

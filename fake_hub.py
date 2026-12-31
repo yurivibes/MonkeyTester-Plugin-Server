@@ -115,6 +115,12 @@ def _parse_status(words: list, line_rest: str) -> tuple[int, str | None]:
     return int(words[0]), body
 
 
+def _response_text(line: str) -> str:
+    """What follows the `->` token: the 4th whitespace-separated field on, as
+    the firmware tokenizes it (a path may itself contain `->`)."""
+    return line.split(None, 3)[3].strip()
+
+
 def parse_rule(line: str):
     """-> ((method, path), Rule) or ((method, path), None) for `-> normal`.
     Raises ValueError with the reason, like the firmware's `err` reply."""
@@ -129,7 +135,7 @@ def parse_rule(line: str):
         raise ValueError("bad method (GET, POST or ANY)")
     if not path.startswith("/"):
         raise ValueError("bad path (must start with /)")
-    resp = line.split("->", 1)[1].strip()
+    resp = _response_text(line)
     rwords = resp.split()
     head = rwords[0]
     key = (method, path)
@@ -550,7 +556,7 @@ class FakeHub:
 
     def rules(self) -> dict:
         with self._lock:
-            out = {f"{m} {p}": r.text.split("->", 1)[1].strip()
+            out = {f"{m} {p}": _response_text(r.text)
                    for (m, p), r in self._rules.items()}
             for t, body in self._mqtt_payloads.items():
                 out[f"mqtt payload {self.topic(t)}"] = body if body else "empty"
