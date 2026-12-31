@@ -814,6 +814,37 @@ class UploadDirTests(unittest.TestCase):
         self.assertEqual(h.plugin.uploads.root, mine)
 
 
+class OpenErrorTests(unittest.TestCase):
+    """A port that exists but can't be opened (busy, no dialout group) must show
+    in /health and /devices `error`. rescan() stored the open failure and then
+    cleared it at its end whenever any port existed, which is always the case
+    when one failed to open."""
+
+    def test_open_failure_is_reported(self):
+        def refuse():
+            raise PermissionError(13, "Permission denied")
+
+        port = "/dev/fake-busy0"
+        orig = Esp32Plugin._candidate_ports
+        Esp32Plugin._candidate_ports = lambda s: [port]
+        self.addCleanup(setattr, Esp32Plugin, "_candidate_ports", orig)
+        plugin = Esp32Plugin(ports=[port], rescan=False, open_serial=refuse,
+                             fake_hub_mode="off", lock_dir="", role_cache="",
+                             firmware_root=tempfile.gettempdir(),
+                             state_dir=tempfile.mkdtemp())
+        self.addCleanup(plugin.close)
+        self.addCleanup(lambda: [b.stop() for b in plugin.boards()])
+        self.assertEqual(plugin.boards(), [])
+        err = plugin.device_error()
+        self.assertIsNotNone(err)
+        self.assertIn(port, err)
+        self.assertIn("Permission denied", err)
+        # a later scan that opens every port clears it
+        plugin._open_serial = lambda: FakeSerial(FakeFirmware(), port)
+        plugin.rescan()
+        self.assertIsNone(plugin.device_error())
+
+
 class JobRetentionTests(unittest.TestCase):
     """PLUGIN_API.md: finished jobs are kept for at least 10 minutes. Retention
     was counted from the job's creation, so a job that ran longer than
