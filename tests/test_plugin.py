@@ -795,6 +795,36 @@ class JobRetentionTests(unittest.TestCase):
         self.assertEqual(self.h.call("GET", f"/jobs/{jid}")[0], 404)
 
 
+class JobStartRaceTests(unittest.TestCase):
+    """start() registered the job (in _jobs/_busy) before job.ctx was set: a
+    cancel or the watchdog in that window hit `None.cancel_event` (HTTP 500)."""
+
+    def test_cancel_while_starting_does_not_crash(self):
+        import plugin_jobs
+        h = Harness()
+        self.addCleanup(h.close)
+        jm = h.server.jobs
+        seen = []
+        orig = plugin_jobs.JobContext
+
+        class Probe(orig):
+            def __init__(self, job, manager):
+                try:  # runs inside start(): cancel the job right now
+                    manager.cancel(job.id)
+                    seen.append("ok")
+                except plugin_server.HttpError as e:
+                    seen.append(e.status)
+                except Exception as e:  # noqa: BLE001 - the bug
+                    seen.append(type(e).__name__)
+                super().__init__(job, manager)
+
+        with unittest.mock.patch.object(plugin_jobs, "JobContext", Probe):
+            job = jm.start({"action": "clear"})
+        self.assertIn(seen[0], ("ok", 404), seen)
+        self.assertIsNotNone(job.ctx)
+        self.assertEqual(jm.get(job.id, 5).state, "passed")
+
+
 class KeepAliveTests(unittest.TestCase):
     """A body the route doesn't read must not leak into the next request on a
     keep-alive connection (MonkeyTester's plugin_client posts `{}` to cancel)."""

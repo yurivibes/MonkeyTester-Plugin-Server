@@ -215,6 +215,9 @@ class JobManager:
         job = Job(id="j-" + uuid.uuid4().hex[:12], device=device_id, device_obj=device_obj,
                   action=name, params=params, timeout_ms=timeout_ms,
                   secret=tuple(action.secret))
+        # The context exists before the job is visible: a cancel or the
+        # watchdog racing this start must never see a job without one.
+        job.ctx = JobContext(job, self)
         with self._cond:
             self._prune()
             if device_id is not None:
@@ -223,7 +226,6 @@ class JobManager:
                                     f"device {device_id} is running job {self._busy[device_id]}")
                 self._busy[device_id] = job.id
             self._jobs[job.id] = job
-        job.ctx = JobContext(job, self)
         threading.Thread(target=self._run, args=(job, action), daemon=True,
                          name=f"job-{job.id}").start()
         threading.Thread(target=self._watchdog, args=(job,), daemon=True).start()
