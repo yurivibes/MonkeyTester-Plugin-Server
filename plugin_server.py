@@ -554,10 +554,18 @@ class Uploads:
                                         f"zip entry escapes the upload dir: {name!r}")
                     if info.is_dir() or not name.lower().endswith(UPLOAD_EXTENSIONS):
                         continue  # directories come from the files; others are skipped
-                    os.makedirs(os.path.dirname(target), mode=0o700, exist_ok=True)
+                    try:
+                        os.makedirs(os.path.dirname(target), mode=0o700, exist_ok=True)
+                        out = open(target, "xb")
+                    except (FileExistsError, NotADirectoryError, IsADirectoryError):
+                        # A duplicate name (or one differing only in case on a
+                        # case-insensitive disk), or a file used as a directory.
+                        raise HttpError(400, "bad_request",
+                                        f"zip entry {name!r} clashes with another "
+                                        "entry") from None
                     # Count the bytes actually inflated: the sizes in the zip
                     # headers are attacker-controlled.
-                    with zf.open(info) as src, open(target, "xb") as out:
+                    with out, zf.open(info) as src:
                         while True:
                             chunk = src.read(1 << 16)
                             if not chunk:

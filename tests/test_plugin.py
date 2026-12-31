@@ -727,5 +727,38 @@ class KeepAliveTests(unittest.TestCase):
         self.assertEqual(json.loads(r.read())["contract"], "monkeytester-plugin")
 
 
+class UploadClashTests(unittest.TestCase):
+    """Zip entries that clash on disk (a duplicate name, a case-insensitive
+    duplicate on macOS, a file used as a directory) are the client's mistake:
+    400, not an internal error."""
+
+    def setUp(self):
+        self.h = Harness()
+        self.addCleanup(self.h.close)
+
+    def _upload(self, entries):
+        import warnings
+        buf = io.BytesIO()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # zipfile warns about duplicate names
+            with zipfile.ZipFile(buf, "w") as zf:
+                for name, data in entries:
+                    zf.writestr(name, data)
+        return self.h.call("POST", "/uploads", raw=buf.getvalue(),
+                           headers={"Content-Type": "application/zip"})
+
+    def test_duplicate_entry_is_400(self):
+        code, r = self._upload([("a.bin", b"1"), ("a.bin", b"2")])
+        self.assertEqual((code, r["code"]), (400, "bad_request"), r)
+
+    def test_file_used_as_a_directory_is_400(self):
+        code, r = self._upload([("x.bin", b"1"), ("x.bin/y.bin", b"2")])
+        self.assertEqual((code, r["code"]), (400, "bad_request"), r)
+
+    def test_clean_zip_still_uploads(self):
+        code, r = self._upload([("a.bin", b"1"), ("build/flasher_args.json", b"{}")])
+        self.assertEqual(code, 201, r)
+
+
 if __name__ == "__main__":
     unittest.main()
