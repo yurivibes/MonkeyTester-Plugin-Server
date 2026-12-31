@@ -29,7 +29,8 @@ intended setting.
 
 **The defaults are identical in MonkeyTester-Plugin-Esp32 and
 MonkeyTester-Plugin-Server** (same `PLUGIN_BIND` default, same token rule, same
-limits; `security.py` and `plugin_server.py` are byte-identical in both repos).
+limits; `security.py` is byte-identical in both repos, and `plugin_server.py`,
+`plugin_actions.py` and `plugin_jobs.py` implement the same contract).
 The sibling plugin is MonkeyTester-Plugin-Esp32 (`ESP32-SENSOR`, :8091).
 
 ## Token setup
