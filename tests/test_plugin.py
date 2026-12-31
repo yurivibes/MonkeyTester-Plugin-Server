@@ -699,6 +699,51 @@ class UsjTests(unittest.TestCase):
         self.assertEqual(self.b.id, "7c:df:a1:a4:8f:00")
 
 
+class BoardReplyTests(unittest.TestCase):
+    """`@mt <id> ok|err` replies are kept only for a request still waiting: a
+    reply that arrives after its request timed out (a slow board) used to stay
+    in Board._replies for the life of the process."""
+
+    class Port:
+        def __init__(self):
+            self.board = None
+            self.answer = True
+
+        def write(self, data):
+            rid = data.decode().split()[1]
+            if self.answer:
+                threading.Timer(0.02, self.board._on_line,
+                                args=(f'@mt {rid} ok {{"n": 1}}',)).start()
+
+        def flush(self):
+            pass
+
+        def close(self):
+            pass
+
+    def setUp(self):
+        from board import Board
+        self.port = self.Port()
+        self.b = Board("/dev/fake0", 115200, plugin_server.EventBus(),
+                       open_serial=lambda: self.port)
+        self.port.board = self.b
+        self.b._open()  # no reader thread: the fake port calls _on_line itself
+
+    def test_late_and_unknown_replies_are_dropped(self):
+        self.port.answer = False
+        with self.assertRaises(plugin_server.ActionFailed):
+            self.b.request(None, "status", timeout=0.05)
+        self.b._on_line('@mt p1 ok {"late": true}')  # the board answers too late
+        self.b._on_line('@mt x9 err {"error": "?"}')  # an id this plugin never sent
+        self.assertEqual(self.b._replies, {})
+        self.assertTrue(self.b.mt)  # still proof that the firmware speaks MT control
+
+    def test_a_reply_in_time_still_arrives(self):
+        reply = self.b.request(None, "status", timeout=2)
+        self.assertEqual((reply.ok, reply.payload), (True, {"n": 1}))
+        self.assertEqual(self.b._replies, {})
+
+
 class KeepAliveTests(unittest.TestCase):
     """A body the route doesn't read must not leak into the next request on a
     keep-alive connection (MonkeyTester's plugin_client posts `{}` to cancel)."""
