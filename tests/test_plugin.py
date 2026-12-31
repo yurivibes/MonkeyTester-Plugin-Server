@@ -699,5 +699,291 @@ class UsjTests(unittest.TestCase):
         self.assertEqual(self.b.id, "7c:df:a1:a4:8f:00")
 
 
+class UsjLockTests(unittest.TestCase):
+    """The console lock follows a native board to the node it reappears on
+    after esptool's reset; it used to be released and never taken again (the
+    port map held None for the new node)."""
+
+    def test_the_lock_moves_with_the_node(self):
+        lock_dir = tempfile.mkdtemp()
+        h = UsjHarness(lock_dir=lock_dir)
+        self.addCleanup(h.close)
+        b = h.plugin.boards()[0]
+        self.assertIsNone(esp32_plugin.try_lock_port(lock_dir, "/dev/ttyACM9"))  # ours
+        job = h.run("reset")
+        self.assertEqual(job["state"], "passed", job)
+        self.assertEqual(b.port, "/dev/ttyACM10")
+        self.assertIsInstance(h.plugin._port_locks.get("/dev/ttyACM10"), int)
+        self.assertNotIn("/dev/ttyACM9", h.plugin._port_locks)
+        # another process (here: another open file) can't take the new node...
+        self.assertIsNone(esp32_plugin.try_lock_port(lock_dir, "/dev/ttyACM10"))
+        # ...but the old one is free again
+        fd = esp32_plugin.try_lock_port(lock_dir, "/dev/ttyACM9")
+        self.assertIsInstance(fd, int)
+        os.close(fd)
+
+
+class BoardReplyTests(unittest.TestCase):
+    """`@mt <id> ok|err` replies are kept only for a request still waiting: a
+    reply that arrives after its request timed out (a slow board) used to stay
+    in Board._replies for the life of the process."""
+
+    class Port:
+        def __init__(self):
+            self.board = None
+            self.answer = True
+
+        def write(self, data):
+            rid = data.decode().split()[1]
+            if self.answer:
+                threading.Timer(0.02, self.board._on_line,
+                                args=(f'@mt {rid} ok {{"n": 1}}',)).start()
+
+        def flush(self):
+            pass
+
+        def close(self):
+            pass
+
+    def setUp(self):
+        from board import Board
+        self.port = self.Port()
+        self.b = Board("/dev/fake0", 115200, plugin_server.EventBus(),
+                       open_serial=lambda: self.port)
+        self.port.board = self.b
+        self.b._open()  # no reader thread: the fake port calls _on_line itself
+
+    def test_late_and_unknown_replies_are_dropped(self):
+        self.port.answer = False
+        with self.assertRaises(plugin_server.ActionFailed):
+            self.b.request(None, "status", timeout=0.05)
+        self.b._on_line('@mt p1 ok {"late": true}')  # the board answers too late
+        self.b._on_line('@mt x9 err {"error": "?"}')  # an id this plugin never sent
+        self.assertEqual(self.b._replies, {})
+        self.assertTrue(self.b.mt)  # still proof that the firmware speaks MT control
+
+    def test_a_reply_in_time_still_arrives(self):
+        reply = self.b.request(None, "status", timeout=2)
+        self.assertEqual((reply.ok, reply.payload), (True, {"n": 1}))
+        self.assertEqual(self.b._replies, {})
+
+
+class FlashAddressTests(unittest.TestCase):
+    """A decimal flash address with a leading zero ("0100") passed
+    FLASH_ADDR_RE but int(addr, 0) refuses it: build_flash_argv raised a bare
+    ValueError while sorting the images, so a flasher_args.json from an upload
+    crashed the job as an internal plugin error instead of bad_firmware."""
+
+    def _args(self, build, addrs):
+        with open(os.path.join(build, "flasher_args.json")) as f:
+            args = json.load(f)
+        files = list(args["flash_files"].values())
+        args["flash_files"] = dict(zip(addrs, files))
+        return args
+
+    def test_leading_zero_decimal_is_bad_firmware(self):
+        build = make_result_build(tempfile.mkdtemp())
+        args = self._args(build, ["0", "0100", "65536"])
+        with self.assertRaises(plugin_server.ActionError) as cm:
+            esp32_plugin.build_flash_argv("/dev/ttyUSB0", build, args, 460800, False)
+        self.assertEqual(cm.exception.code, "bad_firmware")
+
+    def test_plain_decimal_and_hex_still_work(self):
+        build = make_result_build(tempfile.mkdtemp())
+        args = self._args(build, ["0", "32768", "0x10000"])
+        argv = esp32_plugin.build_flash_argv("/dev/ttyUSB0", build, args, 460800, False)
+        self.assertEqual([a for a in argv if a in ("0", "32768", "0x10000")],
+                         ["0", "32768", "0x10000"])
+
+
+class UploadDirTests(unittest.TestCase):
+    """PLUGIN_UPLOAD_DIR is used without touching the default upload dir.
+    Plugin.__init__ always created <tmp>/mt-plugin-uploads first; when that
+    dir was another user's (or a symlink) Uploads() raised and the plugin
+    could not start, although the error itself says to set PLUGIN_UPLOAD_DIR."""
+
+    def test_env_dir_wins_over_a_broken_default(self):
+        fake_tmp = tempfile.mkdtemp()
+        os.symlink(tempfile.mkdtemp(), os.path.join(fake_tmp, "mt-plugin-uploads"))
+        mine = os.path.join(tempfile.mkdtemp(), "uploads")
+        with unittest.mock.patch.dict(os.environ, {"PLUGIN_UPLOAD_DIR": mine}), \
+                unittest.mock.patch.object(plugin_server.tempfile, "gettempdir",
+                                           return_value=fake_tmp):
+            h = Harness(state_dir=tempfile.mkdtemp())
+        self.addCleanup(h.close)
+        self.assertEqual(h.plugin.uploads.root, mine)
+
+
+class OpenErrorTests(unittest.TestCase):
+    """A port that exists but can't be opened (busy, no dialout group) must show
+    in /health and /devices `error`. rescan() stored the open failure and then
+    cleared it at its end whenever any port existed, which is always the case
+    when one failed to open."""
+
+    def test_open_failure_is_reported(self):
+        def refuse():
+            raise PermissionError(13, "Permission denied")
+
+        port = "/dev/fake-busy0"
+        orig = Esp32Plugin._candidate_ports
+        Esp32Plugin._candidate_ports = lambda s: [port]
+        self.addCleanup(setattr, Esp32Plugin, "_candidate_ports", orig)
+        plugin = Esp32Plugin(ports=[port], rescan=False, open_serial=refuse,
+                             fake_hub_mode="off", lock_dir="", role_cache="",
+                             firmware_root=tempfile.gettempdir(),
+                             state_dir=tempfile.mkdtemp())
+        self.addCleanup(plugin.close)
+        self.addCleanup(lambda: [b.stop() for b in plugin.boards()])
+        self.assertEqual(plugin.boards(), [])
+        err = plugin.device_error()
+        self.assertIsNotNone(err)
+        self.assertIn(port, err)
+        self.assertIn("Permission denied", err)
+        # a later scan that opens every port clears it
+        plugin._open_serial = lambda: FakeSerial(FakeFirmware(), port)
+        plugin.rescan()
+        self.assertIsNone(plugin.device_error())
+
+
+class EnvFloatTests(unittest.TestCase):
+    """ESP32_READY_TIMEOUT_S / ESP32_USJ_REAPPEAR_S were float()ed at import
+    time: a typo in the service unit crashed the plugin with a traceback,
+    while the integer variables fall back to their defaults (_env_int)."""
+
+    def test_bad_values_fall_back_to_the_defaults(self):
+        import subprocess
+        env = dict(os.environ, ESP32_READY_TIMEOUT_S="20s", ESP32_USJ_REAPPEAR_S=" ")
+        out = subprocess.run(
+            [sys.executable, "-c", "import esp32_plugin as p; "
+             "print(p.READY_TIMEOUT_S, p.USJ_REAPPEAR_S)"],
+            cwd=os.path.dirname(HERE), env=env, capture_output=True, text=True,
+            timeout=60, check=False)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout.split(), ["20.0", "10.0"])
+
+    def test_good_values_are_used(self):
+        import esp32_actions
+        with unittest.mock.patch.dict(os.environ, {"X_TEST_F": "2.5"}):
+            self.assertEqual(esp32_actions._env_float("X_TEST_F", 9), 2.5)
+
+
+class JobRetentionTests(unittest.TestCase):
+    """PLUGIN_API.md: finished jobs are kept for at least 10 minutes. Retention
+    was counted from the job's creation, so a job that ran longer than
+    JOB_RETENTION_S (timeout_ms allows an hour, e.g. a slow bundled build) was
+    pruned by the next POST /jobs right after finishing: GET /jobs/<id> 404."""
+
+    def setUp(self):
+        self.h = Harness()
+        self.addCleanup(self.h.close)
+
+    def test_a_long_job_is_kept_after_it_finishes(self):
+        jid = self.h.run("clear")["id"]
+        # It started 16 minutes ago and has just finished.
+        self.h.server.jobs._jobs[jid].created_monotonic -= plugin_server.JOB_RETENTION_S + 60
+        self.h.run("clear")  # the next POST /jobs prunes
+        code, job = self.h.call("GET", f"/jobs/{jid}")
+        self.assertEqual((code, job.get("state")), (200, "passed"), job)
+
+    def test_old_finished_jobs_are_still_pruned(self):
+        jid = self.h.run("clear")["id"]
+        j = self.h.server.jobs._jobs[jid]
+        j.created_monotonic -= plugin_server.JOB_RETENTION_S + 60
+        j.finished_monotonic -= plugin_server.JOB_RETENTION_S + 1
+        self.h.run("clear")
+        self.assertEqual(self.h.call("GET", f"/jobs/{jid}")[0], 404)
+
+
+class JobStartRaceTests(unittest.TestCase):
+    """start() registered the job (in _jobs/_busy) before job.ctx was set: a
+    cancel or the watchdog in that window hit `None.cancel_event` (HTTP 500)."""
+
+    def test_cancel_while_starting_does_not_crash(self):
+        import plugin_jobs
+        h = Harness()
+        self.addCleanup(h.close)
+        jm = h.server.jobs
+        seen = []
+        orig = plugin_jobs.JobContext
+
+        class Probe(orig):
+            def __init__(self, job, manager):
+                try:  # runs inside start(): cancel the job right now
+                    manager.cancel(job.id)
+                    seen.append("ok")
+                except plugin_server.HttpError as e:
+                    seen.append(e.status)
+                except Exception as e:  # noqa: BLE001 - the bug
+                    seen.append(type(e).__name__)
+                super().__init__(job, manager)
+
+        with unittest.mock.patch.object(plugin_jobs, "JobContext", Probe):
+            job = jm.start({"action": "clear"})
+        self.assertIn(seen[0], ("ok", 404), seen)
+        self.assertIsNotNone(job.ctx)
+        self.assertEqual(jm.get(job.id, 5).state, "passed")
+
+
+class KeepAliveTests(unittest.TestCase):
+    """A body the route doesn't read must not leak into the next request on a
+    keep-alive connection (MonkeyTester's plugin_client posts `{}` to cancel)."""
+
+    def setUp(self):
+        self.h = Harness()
+        self.addCleanup(self.h.close)
+
+    def test_unread_body_does_not_poison_the_next_request(self):
+        import http.client
+        jid = self.h.run("clear")["id"]
+        conn = http.client.HTTPConnection("127.0.0.1", self.h.server.port, timeout=10)
+        self.addCleanup(conn.close)
+        hdrs = {"Content-Type": "application/json"}
+        conn.request("POST", f"/jobs/{jid}/cancel", body=b"{}", headers=hdrs)
+        r = conn.getresponse()
+        self.assertEqual(r.status, 200)
+        self.assertEqual(json.loads(r.read())["job"]["id"], jid)
+        conn.request("GET", "/devices", body=b'{"x": 1}', headers=hdrs)  # body on a GET
+        r = conn.getresponse()
+        self.assertEqual(r.status, 200)
+        r.read()
+        conn.request("GET", "/health")
+        r = conn.getresponse()
+        self.assertEqual(r.status, 200)
+        self.assertEqual(json.loads(r.read())["contract"], "monkeytester-plugin")
+
+
+class UploadClashTests(unittest.TestCase):
+    """Zip entries that clash on disk (a duplicate name, a case-insensitive
+    duplicate on macOS, a file used as a directory) are the client's mistake:
+    400, not an internal error."""
+
+    def setUp(self):
+        self.h = Harness()
+        self.addCleanup(self.h.close)
+
+    def _upload(self, entries):
+        import warnings
+        buf = io.BytesIO()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # zipfile warns about duplicate names
+            with zipfile.ZipFile(buf, "w") as zf:
+                for name, data in entries:
+                    zf.writestr(name, data)
+        return self.h.call("POST", "/uploads", raw=buf.getvalue(),
+                           headers={"Content-Type": "application/zip"})
+
+    def test_duplicate_entry_is_400(self):
+        code, r = self._upload([("a.bin", b"1"), ("a.bin", b"2")])
+        self.assertEqual((code, r["code"]), (400, "bad_request"), r)
+
+    def test_file_used_as_a_directory_is_400(self):
+        code, r = self._upload([("x.bin", b"1"), ("x.bin/y.bin", b"2")])
+        self.assertEqual((code, r["code"]), (400, "bad_request"), r)
+
+    def test_clean_zip_still_uploads(self):
+        code, r = self._upload([("a.bin", b"1"), ("build/flasher_args.json", b"{}")])
+        self.assertEqual(code, 201, r)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -29,7 +29,8 @@ intended setting.
 
 **The defaults are identical in MonkeyTester-Plugin-Esp32 and
 MonkeyTester-Plugin-Server** (same `PLUGIN_BIND` default, same token rule, same
-limits; `security.py` and `plugin_server.py` are byte-identical in both repos).
+limits; `security.py` is byte-identical in both repos, and `plugin_server.py`,
+`plugin_actions.py` and `plugin_jobs.py` implement the same contract).
 The sibling plugin is MonkeyTester-Plugin-Esp32 (`ESP32-SENSOR`, :8091).
 
 ## Token setup
@@ -86,7 +87,9 @@ The sibling plugin is MonkeyTester-Plugin-Esp32 (`ESP32-SENSOR`, :8091).
   and 256 MiB unpacked (counted while inflating, not trusted from the headers)
   → 413. Only `.bin` and `.json` files are written; other entries are skipped.
   The upload root is created `0700` and must be a real directory owned by the
-  plugin's user. Uploads expire after an hour.
+  plugin's user. Uploads expire an hour after their upload or their last use
+  by a job; the prune only removes upload directories (`<12 hex>`), never
+  other entries of the upload root.
 - **Subprocesses:** esptool and, for `flash` without `firmware_dir`, `nix build`
   of the bundled firmware (`path:<ESP32_FIRMWARE_SRC>#firmware-<target>-<variant>`,
   the target from the board's chip and the variant from an allow-list). Both

@@ -28,7 +28,8 @@ anything; that section is the single source for them. In short:
   README.md → Install doesn't work as written, fix it in the same PR.
 
 ## Critical Rules
-- **The plugin API is a contract.** `plugin_server.py` implements
+- **The plugin API is a contract.** `plugin_server.py` (with `plugin_jobs.py` for
+  jobs/events and `plugin_actions.py` for the action schema) implements
   `PLUGIN_API.md` from the MonkeyTester repo. Don't add or change endpoints,
   job states or fields here without changing that document first (and bumping
   `contract_version` for breaking changes).
@@ -67,7 +68,8 @@ anything; that section is the single source for them. In short:
   sensor plugin — don't move them back. The lock dir and role cache defaults
   (`/tmp/mt-esp32-locks`, `/tmp/mt-esp32-roles.json`) must match ESP32-SENSOR's
   exactly: they are the cross-process protocol.
-- **The fake server (`fake_hub.py`, `fake_mqtt.py`) is the one protocol exception:** it
+- **The fake server (`fake_hub.py`, `fake_hub_rules.py`, `fake_hub_http.py`,
+  `fake_mqtt.py`) is the one protocol exception:** it
   implements server-protocol.md sections 1-4 and 4a (MQTT) and the server rule
   language (including the `mqtt` directives) itself, plus the fake-only `clock`
   directive.
@@ -89,7 +91,14 @@ anything; that section is the single source for them. In short:
   leave the hub board on a `release-test` build at its usual address with
   working Wi-Fi, delete the scratch state dir (it holds the password) and start
   the service again (`curl :8093/health`).
-- Keep ACTIONS.md in step with `_build_actions()`.
+- Keep ACTIONS.md in step with `_build_actions()` (`esp32_actions.py`).
+- **Module split, re-exports kept.** `esp32_plugin.py` re-exports the names of
+  `esp32_actions.py`, `esp32_flash.py` and `esp32_ownership.py`; `plugin_server.py`
+  those of `plugin_jobs.py` and `plugin_actions.py`; `fake_hub.py` those of
+  `fake_hub_rules.py` and `fake_hub_http.py`. Tests patch some names on the
+  re-exporting module (`esp32_plugin.usb_mac`, `esp32_plugin.Board`,
+  `esp32_plugin.USJ_REAPPEAR_S`, `plugin_server.MAX_UPLOAD_ENTRIES`/`MAX_UNZIPPED_BYTES`):
+  keep the code that uses them in that module, or move the patch with it.
 - **`GET /docs` renders README.md** through `docs_page.py`, a renderer copied
   verbatim into every MonkeyTester plugin: don't edit the copy here (report a
   renderer bug instead). `/health` reports `"docs": "/docs"` only while README.md

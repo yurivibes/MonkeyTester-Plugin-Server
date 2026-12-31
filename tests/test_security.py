@@ -17,6 +17,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import zipfile
 from unittest import mock
@@ -303,6 +304,35 @@ class UploadTests(unittest.TestCase):
             ps.Uploads(os.path.join(tmp, "link"))
         ps.Uploads(os.path.join(tmp, "real"))
         self.assertEqual(stat.S_IMODE(os.stat(os.path.join(tmp, "real")).st_mode), 0o700)
+
+    def own_root(self) -> str:
+        """A fresh upload root, so pruning never sees the shared default dir."""
+        self.h.plugin.uploads = ps.Uploads(os.path.join(tempfile.mkdtemp(), "up"))
+        return self.h.plugin.uploads.root
+
+    def test_prune_only_touches_upload_dirs(self):
+        # Before: every entry of the upload root older than the TTL was rmtree'd, so a
+        # PLUGIN_UPLOAD_DIR shared with other files (as the error message suggests: "a
+        # directory of your own") lost them.
+        keep = os.path.join(self.own_root(), "my-notes")
+        os.makedirs(keep)
+        with open(os.path.join(keep, "todo.txt"), "w") as f:
+            f.write("keep me")
+        os.utime(keep, (0, 0))
+        self.assertEqual(self.upload(zip_bytes([("app.bin", b"\0")]))[0], 201)  # prunes
+        self.assertTrue(os.path.isfile(os.path.join(keep, "todo.txt")))
+
+    def test_upload_in_use_is_not_pruned(self):
+        # Before: an upload nearly an hour old, taken by a flash job, was deleted by the
+        # next POST /uploads while the job (timeout up to 1 h) still read it.
+        self.own_root()
+        code, r = self.upload(zip_bytes([("app.bin", b"\0")]))
+        self.assertEqual(code, 201, r)
+        aged = time.time() - ps.UPLOAD_TTL_S - 5
+        os.utime(r["path"], (aged, aged))
+        self.assertEqual(self.h.plugin.resolve_path(r["upload"]), r["path"])  # a job starts
+        self.assertEqual(self.upload(zip_bytes([("app.bin", b"\0")]))[0], 201)  # prunes
+        self.assertTrue(os.path.isdir(r["path"]))
 
 
 class ValidatorTests(unittest.TestCase):

@@ -38,26 +38,37 @@ MonkeyTester ──────────────────────�
 
 ```
 ┌─ esp32_plugin.py ─────────────────────────────────────────────────────┐
-│  Esp32Plugin(Plugin)                                                  │
+│  Esp32Plugin(Esp32Actions, Plugin)                                    │
 │   rescan thread (5 s) ─► Board × N ─► board.py (serial, MT control)   │
-│   actions: flash reset factory-reset expect clear forget              │
-│   GET /config ─► device_config.py (settings, nix build argv)          │
-│   FakeHub ─► fake_hub.py ─► fake_mqtt.py (Broker)                     │
+│   locks + role cache ─► esp32_ownership.py                            │
+│   esp32_actions.py: flash reset factory-reset expect clear forget,    │
+│     GET /config ─► device_config.py (settings, nix build argv)        │
+│     esptool / run_tool ─► esp32_flash.py                              │
+│   FakeHub ─► fake_hub.py ─► fake_hub_rules.py, fake_hub_http.py,      │
+│                             fake_mqtt.py (Broker)                     │
 └───────────────▲───────────────────────────────────────────────────────┘
                 │ subclass: actions(), devices(), resolve_device() …
 ┌─ plugin_server.py ────────────────────────────────────────────────────┐
-│  HTTP handler · JobManager · EventBus · Uploads · param validation    │
+│  HTTP handler · Uploads · Plugin interface · token check              │
+│  plugin_jobs.py (JobManager, EventBus) · plugin_actions.py (schema)   │
 │  uses security.py (bind/token policy, validators) and docs_page.py    │
 └───────────────────────────────────────────────────────────────────────┘
 ```
 
 | Path | Responsibility |
 |---|---|
-| `plugin_server.py` | Generic plugin API server: routes, `Action`/`Param` schemas, jobs (states, watchdog, cancel, long-poll), `EventBus` for `/events`, `Uploads` (zip → `upload:<id>`), token check. No ESP32 code. |
-| `esp32_plugin.py` | The ESP32 plugin: board discovery and role ownership (locks + role cache), the six actions, esptool/flash argv, bundled-firmware build, `GET /config`, fake-server lifecycle, `main()` and env parsing. |
+| `plugin_server.py` | Generic plugin API server: routes, `Uploads` (zip → `upload:<id>`), the `Plugin` interface, token check. No ESP32 code. Re-exports every name of `plugin_actions.py` and `plugin_jobs.py`. |
+| `plugin_actions.py` | `Action`/`Param` schemas, param validation, the outcome exceptions (`ActionFailed`, `ActionError`, `JobTimeout`, `JobCancelled`, `HttpError`). |
+| `plugin_jobs.py` | Jobs (states, watchdog, cancel, long-poll, retention after finishing), `EventBus` for `/events`. |
+| `esp32_plugin.py` | The ESP32 plugin: board discovery, role ownership decisions, device resolution, fake-server lifecycle, `main()` and env parsing. Re-exports the names of the three `esp32_*` modules below. |
+| `esp32_actions.py` | `Esp32Actions` mixin: the six actions, the bundled-firmware build, `GET /config`. |
+| `esp32_flash.py` | `flasher_args.json` reading and checks, esptool argv (flash, reset, chip-id), `run_tool`. |
+| `esp32_ownership.py` | Lock files (`try_lock_port`), role cache (`lock_cache_*`), `usb_mac`: the cross-process protocol with ESP32-SENSOR. |
 | `board.py` | One board on one serial port: transport kind (`port_kind`: `uart-bridge` or `usb-serial-jtag`), reader thread, `@mt` request/reply, reset, probe. |
 | `device_config.py` | The six network settings: validation (mirrors `firmware/main/mt_config.c`), Kconfig defaults, stored values (`build_defaults.json`), `SERVER_*` build env, `nix build` command. |
-| `fake_hub.py` | Software hub: HTTP API (server-protocol sections 1-4), registry, history, rule language incl. `mqtt` and `clock` directives, mock clock, mDNS advertiser. |
+| `fake_hub.py` | Software hub: HTTP API answers (server-protocol sections 1-4), registry, history, `mqtt` and `clock` directives, MQTT topics, mDNS advertiser. |
+| `fake_hub_rules.py` | The hub rule language (`parse_rule`, `hang`/`delay`/`sequence`) and the mock clock. |
+| `fake_hub_http.py` | The fake hub's HTTP request handler: request limits, rule application. |
 | `fake_mqtt.py` | MQTT 3.1.1 broker for the fake server (standard library only). |
 | `security.py` | Bind/token policy and validators (MAC, serial port, job/upload ids, contained paths). Shared with the sibling plugin repo. |
 | `docs_page.py` | Renders README.md for `GET /docs`. Copied verbatim into every MonkeyTester plugin. |
@@ -175,16 +186,17 @@ rules itself (`fake_hub.parse_rule`).
 
 ## Constraints and extension points
 
-- **Add an action:** add an `Action(...)` in `Esp32Plugin._build_actions()` and an `act_<name>`
-  method, add it to `tests/`, and update [ACTIONS.md](ACTIONS.md) in the same change. If
+- **Add an action:** add an `Action(...)` in `Esp32Actions._build_actions()` (`esp32_actions.py`)
+  and an `act_<name>` method, add it to `tests/`, and update [ACTIONS.md](ACTIONS.md) in the same change. If
   the board needs a new command, change `firmware/docs/mt-control.md` first, then the firmware,
   then `tests/fake_board.py`, and bump the MT `proto`.
 - **Add a fake-server behaviour:** change the spec (`firmware/docs/server-protocol.md`) first,
-  then `fake_hub.py` / `fake_mqtt.py`. The fake must behave like the hub firmware.
+  then `fake_hub.py` / `fake_hub_rules.py` / `fake_mqtt.py`. The fake must behave like the hub
+  firmware.
 - **Add a network setting:** `device_config.py`, `firmware/main/mt_config.c`,
   `firmware/main/Kconfig.projbuild`, `firmware/flake.nix` env, and `docs/firmware-config.md`
   together.
-- **Do not touch:** the plugin API shape in `plugin_server.py` without changing `PLUGIN_API.md`
+- **Do not touch:** the plugin API shape in `plugin_server.py` / `plugin_jobs.py` without changing `PLUGIN_API.md`
   in the MonkeyTester repo; `docs_page.py` (shared verbatim); `security.py` (identical in both
   ESP32 plugin repos); the `/tmp` lock and role-cache defaults (a cross-process protocol).
 - **Never** return the Wi-Fi password over HTTP, serial, job params or logs.

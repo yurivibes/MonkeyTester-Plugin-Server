@@ -399,13 +399,20 @@ firmware dir, build failure, esptool failure, port gone). Codes:
 
 | File | What |
 |---|---|
-| `plugin_server.py` | The generic plugin API server: jobs, long-poll waits, events, uploads. No ESP32 code. |
+| `plugin_server.py` | The generic plugin API server: HTTP routes, token check, uploads, the `Plugin` interface. No ESP32 code. Re-exports the names of the two modules below |
+| `plugin_actions.py` | The action schema (`Action`, `Param`, param validation) and the outcome exceptions (`ActionFailed`, `ActionError`, `HttpError`, ...) |
+| `plugin_jobs.py` | Jobs (states, watchdog, cancel, long-poll waits, retention) and the `EventBus` behind `GET /events` |
 | `docs_page.py` | Renders README.md into the `GET /docs` HTML page. Shared verbatim by every MonkeyTester plugin; don't edit the copy here. |
 | `security.py` | Bind/token policy and request-input validators (MAC, serial port, job/upload ids, contained paths); identical in both ESP32 plugin repos. See [SECURITY.md](SECURITY.md). |
-| `esp32_plugin.py` | Board discovery, role ownership, actions, flashing, building the bundled firmware, `GET /config`, the fake server, `main()` |
+| `esp32_plugin.py` | Board discovery and role ownership, device resolution, the fake server's lifecycle, `main()` and the environment |
+| `esp32_actions.py` | The six actions, building the bundled firmware, `GET /config` (a mixin of the plugin class) |
+| `esp32_flash.py` | `flasher_args.json`, the esptool command lines (checked values), running a tool inside a job |
+| `esp32_ownership.py` | The lock files and role cache shared with ESP32-SENSOR, and the MAC in a native port's USB name |
 | `device_config.py` | The six network settings: their checks (the firmware's own), Kconfig defaults, the stored values (`build_defaults.json`), the `nix build` command |
 | `firmware/` | The server firmware (ESP-IDF, C) with its own flake, docs (`firmware/docs/mt-control.md`, `server-protocol.md`) and host tests (`bash firmware/test/host/run.sh`) |
-| `fake_hub.py` | The fake server: hub HTTP API, MQTT topics and `mqtt` directives, registry/history, rule language, mDNS |
+| `fake_hub.py` | The fake server: registry/history, hub API answers, MQTT topics and `mqtt`/`clock` directives, mDNS |
+| `fake_hub_rules.py` | The fake server's rule language parser and its mock clock |
+| `fake_hub_http.py` | The fake server's HTTP request handler (request limits, applying the rules) |
 | `fake_mqtt.py` | The fake server's MQTT 3.1.1 broker (standard library; the hub is its only publisher) |
 | `board.py` | One board on one serial port: its transport (`port_kind`: UART bridge or native USB-Serial-JTAG), reader thread, MT control, reset |
 | `tests/` | Contract and action tests with fake boards (`fake_board.py`) and the fake server; `test_hub.py` covers the server roles, the fake server and the split ownership; `test_mqtt.py` the MQTT feed and directives through a real client (`mqtt_client.py`); `test_device_config.py` building and flashing with `fake_nix.py`, the stored values, and `GET /config`; `test_fake_hub_addr.py` the fake server's advertised address; `test_security.py` the bind/token policy and validators; `test_docs_page.py` the `/docs` renderer |

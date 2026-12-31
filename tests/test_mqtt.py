@@ -540,5 +540,47 @@ class TopicMatchTests(unittest.TestCase):
         self.assertFalse(fake_mqtt.valid_filter("mt/a+"))
 
 
+class UnsubscribeRaceTests(unittest.TestCase):
+    """UNSUBSCRIBE (client rx thread) must not change a client's filter set
+    while publish() (the hub's thread: a report, the time ticker) iterates it:
+    `Set changed size during iteration` escaped from publish() into the
+    caller, killing e.g. the time ticker thread for good."""
+
+    def test_unsubscribe_during_publish(self):
+        import struct
+        broker = fake_mqtt.Broker(port=0, bind="127.0.0.1")
+        broker.start()
+        self.addCleanup(broker.stop)
+        c = MqttClient(broker.port)
+        self.addCleanup(c.close)
+        self.assertEqual(c.subscribe("a/1", "a/2", "a/3"), [0, 0, 0])
+        server_side = broker._clients[0]
+        orig = fake_mqtt.topic_matches
+        fired = []
+
+        def matches_while_unsubscribing(flt, topic):
+            if not fired:
+                fired.append(True)
+                body = struct.pack("!H", 9) + struct.pack("!H", 3) + b"a/1"
+                c.sock.sendall(bytes([0xA2, len(body)]) + body)  # UNSUBSCRIBE a/1
+                end = time.time() + 0.5  # give the broker's rx thread its chance
+                while time.time() < end and len(server_side.filters) == 3:
+                    time.sleep(0.01)
+            return orig(flt, topic)
+
+        fake_mqtt.topic_matches = matches_while_unsubscribing
+        try:
+            broker.publish("b/0", b"x")  # matches no filter: every one is looked at
+        finally:
+            fake_mqtt.topic_matches = orig
+        self.assertEqual(fired, [True])
+        end = time.time() + 2
+        while time.time() < end and "a/1" in server_side.filters:
+            time.sleep(0.01)
+        self.assertEqual(server_side.filters, {"a/2", "a/3"})  # the unsubscribe landed
+        broker.publish("a/3", b"y")
+        self.assertEqual(c.message()[:2], ("a/3", b"y"))
+
+
 if __name__ == "__main__":
     unittest.main()

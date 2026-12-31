@@ -95,6 +95,7 @@ class Board:
         self._lines: deque = deque(maxlen=LINE_HISTORY)  # (seq, monotonic, text)
         self._line_seq = 0
         self._replies: dict[str, VtReply] = {}
+        self._pending: set[str] = set()       # request ids still waiting for a reply
         self._ids = itertools.count(1)
         self._paused = threading.Event()
         self._stop = threading.Event()
@@ -231,7 +232,11 @@ class Board:
             if kind == "ok" and isinstance(payload, dict) and "proto" in payload:
                 self._learn(payload)
             self.mt = True
-            self._replies[rid] = VtReply(kind == "ok", payload)
+            # Only for a request that still waits: a reply that comes after
+            # its request gave up (or to an id we never sent) would stay in
+            # _replies forever.
+            if rid in self._pending:
+                self._replies[rid] = VtReply(kind == "ok", payload)
 
     def _learn(self, payload) -> None:
         if not isinstance(payload, dict):
@@ -271,22 +276,29 @@ class Board:
         line = f"@mt {rid} {command}"
         if ctx:
             ctx.log(f"-> @mt {rid} {log_as}" if log_as is not None else f"-> {line}")
-        self.write_line(line)
-        end = time.monotonic() + timeout
         with self._cond:
-            while rid not in self._replies:
-                if ctx:
-                    ctx.check()
-                left = end - time.monotonic()
-                if ctx:
-                    left = min(left, ctx.remaining())
-                if left <= 0:
+            self._pending.add(rid)
+        try:
+            self.write_line(line)
+            end = time.monotonic() + timeout
+            with self._cond:
+                while rid not in self._replies:
                     if ctx:
                         ctx.check()
-                    raise ActionFailed(f"no reply to {command!r} within {timeout:.1f}s "
-                                       "(firmware without MT_CONTROL?)", code="no_reply")
-                self._cond.wait(min(left, 0.25))
-            reply = self._replies.pop(rid)
+                    left = end - time.monotonic()
+                    if ctx:
+                        left = min(left, ctx.remaining())
+                    if left <= 0:
+                        if ctx:
+                            ctx.check()
+                        raise ActionFailed(f"no reply to {command!r} within {timeout:.1f}s "
+                                           "(firmware without MT_CONTROL?)", code="no_reply")
+                    self._cond.wait(min(left, 0.25))
+                reply = self._replies.pop(rid)
+        finally:
+            with self._cond:
+                self._pending.discard(rid)
+                self._replies.pop(rid, None)
         if ctx:
             ctx.log(f"<- @mt {rid} {'ok' if reply.ok else 'err'} {json.dumps(reply.payload)}")
         return reply
