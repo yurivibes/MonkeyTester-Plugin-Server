@@ -87,7 +87,8 @@ The sibling plugin is MonkeyTester-Plugin-Esp32 (`ESP32-SENSOR`, :8091).
   and 256 MiB unpacked (counted while inflating, not trusted from the headers)
   → 413. Only `.bin` and `.json` files are written; other entries are skipped.
   The upload root is created `0700` and must be a real directory owned by the
-  plugin's user. Uploads expire after an hour.
+  plugin's user. Uploads expire after an hour; the prune only removes upload
+  directories (`<12 hex>`), never other entries of the upload root.
 - **Subprocesses:** esptool and, for `flash` without `firmware_dir`, `nix build`
   of the bundled firmware (`path:<ESP32_FIRMWARE_SRC>#firmware-<target>-<variant>`,
   the target from the board's chip and the variant from an allow-list). Both

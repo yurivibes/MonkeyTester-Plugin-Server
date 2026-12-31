@@ -304,6 +304,23 @@ class UploadTests(unittest.TestCase):
         ps.Uploads(os.path.join(tmp, "real"))
         self.assertEqual(stat.S_IMODE(os.stat(os.path.join(tmp, "real")).st_mode), 0o700)
 
+    def own_root(self) -> str:
+        """A fresh upload root, so pruning never sees the shared default dir."""
+        self.h.plugin.uploads = ps.Uploads(os.path.join(tempfile.mkdtemp(), "up"))
+        return self.h.plugin.uploads.root
+
+    def test_prune_only_touches_upload_dirs(self):
+        # Before: every entry of the upload root older than the TTL was rmtree'd, so a
+        # PLUGIN_UPLOAD_DIR shared with other files (as the error message suggests: "a
+        # directory of your own") lost them.
+        keep = os.path.join(self.own_root(), "my-notes")
+        os.makedirs(keep)
+        with open(os.path.join(keep, "todo.txt"), "w") as f:
+            f.write("keep me")
+        os.utime(keep, (0, 0))
+        self.assertEqual(self.upload(zip_bytes([("app.bin", b"\0")]))[0], 201)  # prunes
+        self.assertTrue(os.path.isfile(os.path.join(keep, "todo.txt")))
+
 
 class ValidatorTests(unittest.TestCase):
     def test_serial_ports(self):
