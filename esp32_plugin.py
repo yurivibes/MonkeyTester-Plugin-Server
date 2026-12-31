@@ -71,8 +71,6 @@ Environment:
 from __future__ import annotations
 
 import glob
-import errno
-import fcntl
 import json
 import os
 import platform
@@ -82,7 +80,6 @@ import shutil
 import signal
 import subprocess  # nosec B404 - argv lists only (esptool), never a shell
 import sys
-import tempfile
 import threading
 import time
 
@@ -90,6 +87,11 @@ import device_config as dc
 import plugin_server as ps
 import security
 from board import PORT_USB_SERIAL_JTAG, PORT_UART_BRIDGE, Board, chip_model, port_kind
+# Re-exported: board ownership (locks, role cache, USB MAC) lives in its own
+# module. The plugin calls these through this module's globals, so tests can
+# still patch esp32_plugin.usb_mac.
+from esp32_ownership import (LOCK_DIR_DEFAULT, ROLE_CACHE_DEFAULT, _lock_name,  # noqa: F401
+                             lock_cache_read, lock_cache_write, try_lock_port, usb_mac)
 from fake_hub import FAKE_HUB_DEFAULT_BIND, FAKE_HUB_ID, MAC_RE, FakeHub
 from plugin_server import (Action, ActionError, ActionFailed, HttpError, JobContext,
                            Param, Plugin, PluginServer, Uploads)
@@ -114,16 +116,9 @@ PLUGIN_DEFAULT_PORT = 8093
 # belong to the sibling ESP32-SENSOR plugin, never to this one.
 OWNED_BOARD_ROLES = ("hub", "server")
 OTHER_BOARD_ROLES = ("sensor",)
-# Fixed /tmp paths on purpose: they are the cross-process protocol with the
-# sibling plugin and must be identical in both repos. Files are opened without
-# following symlinks (locks) or replaced atomically from a private temp file
-# (role cache); see SECURITY.md for the shared-/tmp caveat.
-LOCK_DIR_DEFAULT = "/tmp/mt-esp32-locks"  # nosec B108 - shared protocol path, see above
-ROLE_CACHE_DEFAULT = "/tmp/mt-esp32-roles.json"  # nosec B108 - shared protocol path
 # After a missed discovery probe: how long to wait for the board's
 # `@mt - ready` line (a port open resets a CP2102N board; it boots in <1 s).
 IDENTIFY_READY_WAIT_S = 3.0
-_MAC_IN_NAME = re.compile(r"[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5}")
 HERE = os.path.dirname(os.path.abspath(__file__))
 # GET /config: how long each board gets to answer `config get`.
 CONFIG_GET_TIMEOUT_S = 2.0
@@ -152,89 +147,6 @@ def _env_mqtt_port():
     if raw == "off":
         return None
     return _env_int("ESP32_FAKE_HUB_MQTT_PORT", 1883) if raw else 1883
-
-
-def _lock_name(port: str) -> str:
-    """Lock file for a serial node, named after its real device path."""
-    return re.sub(r"[^A-Za-z0-9_.+-]", "-", os.path.realpath(port))
-
-
-def try_lock_port(lock_dir: str, port: str):
-    """Try to take the shared lock for `port`.
-
-    fd (locked by this process; the OS drops it if the process exits),
-    None (the other plugin holds it, skip this node until the next rescan)
-    or False (locking unavailable — e.g. a fake port: assume this host
-    is the only plugin and keep the pre-split behaviour).
-    """
-    try:
-        os.makedirs(lock_dir, mode=0o700, exist_ok=True)
-        fd = os.open(os.path.join(lock_dir, _lock_name(port)),
-                     os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
-    except OSError:
-        return False
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # exclusive, non-blocking
-        return fd
-    except OSError as e:
-        os.close(fd)
-        if e.errno in (errno.EWOULDBLOCK, errno.EAGAIN):
-            return None  # the other plugin owns this console
-        return False
-
-
-def lock_cache_read(path: str) -> dict:
-    try:
-        with open(path) as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except (OSError, json.JSONDecodeError):
-        return {}
-
-
-def lock_cache_write(path: str, key: str, value: str) -> None:
-    try:
-        data = lock_cache_read(path)
-        data[key] = value
-        # A private, uniquely named temp file (O_EXCL, never a pre-planted
-        # symlink), then an atomic rename over the cache.
-        fd, tmp = tempfile.mkstemp(prefix=os.path.basename(path) + ".",
-                                   dir=os.path.dirname(path) or ".")
-        try:
-            with os.fdopen(fd, "w") as f:
-                json.dump(data, f, indent=1)
-            os.replace(tmp, path)
-        except BaseException:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
-    except OSError:
-        pass
-
-
-def usb_mac(port: str) -> str | None:
-    """The MAC a serial node's USB metadata reports, if it reports one.
-
-    An ESP32's native USB-Serial-JTAG interface puts the board's MAC in its USB
-    serial number (uppercase colon form, e.g. `AC:27:6E:FA:BB:5C`), and udev puts
-    that serial number in the `/dev/serial/by-id/usb-…` name of the node — so the
-    board is identified at discovery, before it answers MT control. Other
-    interfaces (the CP2102N bridge: its own serial, `68a5…`) don't, and those
-    boards keep being identified by the firmware's `status` as before."""
-    real = os.path.realpath(port)
-    names = [os.path.basename(port), os.path.basename(real)]
-    if not names[1].startswith("usb-"):  # a plain node: look for its by-id link
-        for link in glob.glob("/dev/serial/by-id/*"):
-            if os.path.realpath(link) == real:
-                names.append(os.path.basename(link))
-                break
-    for name in names:
-        m = _MAC_IN_NAME.search(name)
-        if m and MAC_RE.match(m.group(0).lower()):
-            return m.group(0).lower()
-    return None
 
 
 # ───────────────────────────── flashing ─────────────────────────────
