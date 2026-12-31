@@ -677,6 +677,21 @@ class FakeHubRuleTests(unittest.TestCase):
         self.assertLess(out["s"], 3)
         self.assertEqual(self.c.get("/devices"), (200, []))
 
+    def test_hang_and_delay_rules_survive_a_restart(self):
+        # The plugin stops the fake while a hub board is attached and starts it
+        # again when the board goes. stop() releases held requests by setting
+        # each rule's event; the rules stayed but kept the set event, so after
+        # the restart `hang` closed at once and `delay` didn't wait.
+        self.hub.add_rule("GET /devices -> hang")
+        self.hub.add_rule("GET /info.json -> delay 400 200 {}")
+        self.hub.stop()
+        self.hub.start()
+        with self.assertRaises((socket.timeout, TimeoutError)):
+            self.c.call("GET", "/devices", timeout=0.5)
+        t = time.monotonic()
+        self.assertEqual(self.c.get("/info.json"), (200, {}))
+        self.assertGreaterEqual(time.monotonic() - t, 0.4)
+
     def test_sequence_replaces_every_temperature(self):
         self.c.post_report(mac="aa:00:00:00:00:01", temp=30.0)
         self.c.post_report(mac="aa:00:00:00:00:02", ok=False)

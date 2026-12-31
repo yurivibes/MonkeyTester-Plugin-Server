@@ -360,6 +360,12 @@ class FakeHub:
             self.port = self._httpd.server_address[1]
             self.error = None
             self.active = True
+            # stop() set every rule's `released` to free the requests it held;
+            # the rules themselves stay. Re-arm them, or a `hang`/`delay` rule
+            # would answer at once after a restart.
+            for r in self._rules.values():
+                if r.released.is_set():
+                    r.released = threading.Event()
             threading.Thread(target=self._httpd.serve_forever, daemon=True,
                              name="fake-hub-http").start()
             self._start_mqtt()
